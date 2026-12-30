@@ -108,11 +108,29 @@ jobs:
                   raise SystemExit("ERROR: Could not find 'venv/bin/pip install' in build.py")
           EOF
 
+      - name: Override outdated aiohttp recipe (pure Python 3.14.5)
+        run: |
+          mkdir -p p4a_recipes/aiohttp
+          cat << 'EOF' > p4a_recipes/aiohttp/__init__.py
+          from pythonforandroid.recipe import PythonRecipe
+
+
+          class AiohttpRecipe(PythonRecipe):
+              version = "3.14.5"
+              url = "https://pypi.python.org/packages/source/a/aiohttp/aiohttp-{version}.tar.gz"
+              depends = ["python3", "setuptools"]
+              call_hostpython_via_targetpython = False
+              install_in_hostpython = False
+
+
+          recipe = AiohttpRecipe()
+          EOF
+
       - name: Build Debug APK
         run: |
           set -o pipefail
           buildozer -v android debug 2>&1 | tee build.log
-
+    
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
