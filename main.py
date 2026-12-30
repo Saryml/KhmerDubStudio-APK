@@ -4,11 +4,14 @@ Streamlined Workflow (No script editors or log viewer) + Keep Alive (WakeLock):
   1. Select Video(s)
   2. Choose Transcribe / Translate / Voice options
   3. Run Auto Batch (Transcribe -> Translate -> TTS + FFmpeg Render + SRT)
+  4. Android 10/11+ Scoped Storage export via MediaStore (shows immediately in Gallery / Movies & Downloads)
 """
 
 import json
 import os
+import shutil
 import threading
+import time
 import traceback
 
 import certifi
@@ -48,12 +51,11 @@ from dub_engine import (
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _KHMER_REG = os.path.join(_APP_DIR, "NotoSansKhmer-Regular.ttf")
 _KHMER_BOLD = os.path.join(_APP_DIR, "NotoSansKhmer-Bold.ttf")
-if os.path.isfile(_KHMER_REG) and os.path.isfile(_KHMER_BOLD):
-    LabelBase.register(
-        name="Roboto",
-        fn_regular=_KHMER_REG,
-        fn_bold=_KHMER_BOLD,
-    )
+LabelBase.register(
+    name="Roboto",
+    fn_regular=_KHMER_REG,
+    fn_bold=_KHMER_BOLD,
+)
 
 
 def _find_china_font():
@@ -111,84 +113,59 @@ class AndroidKeepAlive:
     def __init__(self):
         self._wake_lock = None
 
-    def _activity(self):
-        if platform != "android":
-            return None
-        try:
-            from jnius import autoclass
-
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            activity = getattr(PythonActivity, "mActivity", None)
-            if activity is None:
-                return None
-            if activity.isFinishing() or activity.isDestroyed():
-                return None
-            return activity
-        except Exception:
-            return None
-
     def acquire(self):
-        activity = self._activity()
-        if activity is None:
+        if platform != "android":
             return
         try:
             from jnius import autoclass
             from android.runnable import run_on_ui_thread
 
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Context = autoclass("android.content.Context")
             PowerManager = autoclass("android.os.PowerManager")
             LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
 
+            activity = PythonActivity.mActivity
+
+            # 1. Partial WakeLock (keeps CPU running if user presses power button)
             if self._wake_lock is None:
                 pm = activity.getSystemService(Context.POWER_SERVICE)
-                if pm is not None:
-                    self._wake_lock = pm.newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK,
-                        "KhmerDubStudio::KeepAliveLock",
-                    )
-                    self._wake_lock.setReferenceCounted(False)
-            if self._wake_lock is not None and not self._wake_lock.isHeld():
+                self._wake_lock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "KhmerDubStudio::KeepAliveLock",
+                )
+            if not self._wake_lock.isHeld():
                 self._wake_lock.acquire()
 
+            # 2. Keep screen on while busy
             @run_on_ui_thread
             def _set_flag():
-                act = self._activity()
-                if act is not None:
-                    win = act.getWindow()
-                    if win is not None:
-                        win.addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
-
+                activity.getWindow().addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
             _set_flag()
         except Exception:
             pass
 
     def release(self):
-        lock = self._wake_lock
-        self._wake_lock = None
-        if lock is not None:
-            try:
-                if lock.isHeld():
-                    lock.release()
-            except Exception:
-                pass
-
-        activity = self._activity()
-        if activity is None:
+        if platform != "android":
             return
         try:
             from jnius import autoclass
             from android.runnable import run_on_ui_thread
 
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
             LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
+            activity = PythonActivity.mActivity
+
+            if self._wake_lock is not None:
+                try:
+                    if self._wake_lock.isHeld():
+                        self._wake_lock.release()
+                except Exception:
+                    pass
 
             @run_on_ui_thread
             def _clear_flag():
-                act = self._activity()
-                if act is not None:
-                    win = act.getWindow()
-                    if win is not None:
-                        win.clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
-
+                activity.getWindow().clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
             _clear_flag()
         except Exception:
             pass
@@ -201,8 +178,7 @@ def _app_writable_output_dir(fallback_dir=None):
         try:
             from jnius import autoclass
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            activity = getattr(PythonActivity, "mActivity", None)
-            ext_dir = activity.getExternalFilesDir(None) if activity is not None else None
+            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
             if ext_dir is not None:
                 candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), "outputs"))
         except Exception:
@@ -219,121 +195,232 @@ def _app_writable_output_dir(fallback_dir=None):
     return fallback_dir or "."
 
 
+def _mime_for_file(file_path):
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".mp4":
+        return "video/mp4"
+    if ext == ".mov":
+        return "video/quicktime"
+    if ext == ".mkv":
+        return "video/x-matroska"
+    if ext == ".m4a":
+        return "audio/mp4"
+    if ext == ".mp3":
+        return "audio/mpeg"
+    if ext == ".srt":
+        # MediaStore.Downloads accepts text/plain reliably on all Android 11+ OEMs
+        return "text/plain"
+    return "application/octet-stream"
+
+
+def _copy_file_to_java_stream(src_path, out_stream):
+    """Copy a local file into a Java OutputStream with low memory usage."""
+    from jnius import autoclass
+
+    FileInputStream = autoclass("java.io.FileInputStream")
+    fis = FileInputStream(src_path)
+    try:
+        try:
+            in_ch = fis.getChannel()
+            out_ch = out_stream.getChannel()
+            size = in_ch.size()
+            pos = 0
+            while pos < size:
+                transferred = in_ch.transferTo(pos, min(4 * 1024 * 1024, size - pos), out_ch)
+                if transferred <= 0:
+                    break
+                pos += transferred
+            if pos >= size:
+                out_stream.flush()
+                return
+        except Exception:
+            pass
+
+        # Fallback: Python chunked write
+        with open(src_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                out_stream.write(chunk, 0, len(chunk))
+        out_stream.flush()
+    finally:
+        try:
+            fis.close()
+        except Exception:
+            pass
+
+
+def _scan_media_file(context, file_path, mime_type=None):
+    """Notify Android MediaScanner so Gallery / Files immediately show the file."""
+    try:
+        from jnius import autoclass
+        MediaScannerConnection = autoclass("android.media.MediaScannerConnection")
+        mimes = [mime_type] if mime_type else None
+        MediaScannerConnection.scanFile(context, [file_path], mimes, None)
+    except Exception:
+        pass
+
+
+def _export_single_mediastore(context, src_path, display_name, mime_type, is_video):
+    """
+    Export file using Android 10/11+ Scoped Storage MediaStore API.
+    - Videos go to Movies/KhmerDubStudio (immediately visible in Gallery / Photos / Video Player)
+    - Audio & SRT go to Download/KhmerDubStudio (visible in Files / Downloads)
+    Returns (display_location, content_uri_str).
+    """
+    from jnius import autoclass, cast
+
+    BuildVersion = autoclass("android.os.Build$VERSION")
+    if BuildVersion.SDK_INT < 29:
+        return None, None
+
+    ContentValues = autoclass("android.content.ContentValues")
+    MediaStoreVideo = autoclass("android.provider.MediaStore$Video$Media")
+    MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
+    resolver = context.getContentResolver()
+
+    values = ContentValues()
+    values.put("title", os.path.splitext(display_name)[0])
+    values.put("_display_name", display_name)
+    values.put("mime_type", mime_type)
+
+    if is_video:
+        rel_path = "Movies/KhmerDubStudio"
+        collection = MediaStoreVideo.getContentUri("external_primary")
+    else:
+        rel_path = "Download/KhmerDubStudio"
+        collection = MediaStoreDownloads.getContentUri("external_primary")
+
+    values.put("relative_path", rel_path)
+    values.put("is_pending", cast("java.lang.Integer", 1))
+
+    uri = resolver.insert(collection, values)
+    if uri is None:
+        return None, None
+
+    out_stream = None
+    try:
+        out_stream = resolver.openOutputStream(uri)
+        if out_stream is None:
+            raise RuntimeError("ContentResolver.openOutputStream returned null")
+        _copy_file_to_java_stream(src_path, out_stream)
+        out_stream.close()
+        out_stream = None
+
+        done_vals = ContentValues()
+        done_vals.put("is_pending", cast("java.lang.Integer", 0))
+        resolver.update(uri, done_vals, None, None)
+        return f"{rel_path}/{display_name}", str(uri.toString())
+    except Exception:
+        if out_stream is not None:
+            try:
+                out_stream.close()
+            except Exception:
+                pass
+        try:
+            resolver.delete(uri, None, None)
+        except Exception:
+            pass
+        raise
+
+
 def _export_to_public_downloads(file_paths, log_cb=None):
-    """Export finished files on Android 11+ via MediaStore Downloads (fallback to /sdcard/Download)."""
+    """
+    Export rendered files so they ALWAYS appear on Android 11+ (API 30+) and older Android:
+      - Uses MediaStore API on Android 10+ (Movies/KhmerDubStudio for videos, Download/KhmerDubStudio for audio/SRT)
+      - Falls back to direct copy + MediaScannerConnection on Android 9 and below (or if MediaStore fails)
+    Returns (saved_labels, warnings, video_uris).
+    """
     if platform != "android":
-        return []
-    import mimetypes
-    import shutil
-    import time
+        return [], [], []
 
     saved = []
+    warnings = []
+    video_uris = []
     stamp = time.strftime("%Y%m%d_%H%M%S")
 
     try:
         from jnius import autoclass
-
-        VERSION = autoclass("android.os.Build$VERSION")
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        activity = getattr(PythonActivity, "mActivity", None)
-        if activity is None:
-            return []
-        resolver = activity.getContentResolver()
-
-        if VERSION.SDK_INT >= 29:
-            MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
-            MediaColumns = autoclass("android.provider.MediaStore$MediaColumns")
-            ContentValues = autoclass("android.content.ContentValues")
-            Environment = autoclass("android.os.Environment")
-
-            for src in file_paths:
-                if not src or not os.path.isfile(src):
-                    continue
-                name = os.path.basename(src)
-                stem, ext = os.path.splitext(name)
-                out_name = name
-                mime = (
-                    "video/mp4" if ext.lower() == ".mp4"
-                    else "audio/mp4" if ext.lower() == ".m4a"
-                    else "application/x-subrip" if ext.lower() == ".srt"
-                    else (mimetypes.guess_type(name)[0] or "application/octet-stream")
-                )
-
-                uri = None
-                try:
-                    values = ContentValues()
-                    values.put(MediaColumns.DISPLAY_NAME, out_name)
-                    values.put(MediaColumns.MIME_TYPE, mime)
-                    values.put(
-                        MediaColumns.RELATIVE_PATH,
-                        f"{Environment.DIRECTORY_DOWNLOADS}/KhmerDubStudio",
-                    )
-                    values.put(MediaColumns.IS_PENDING, 1)
-
-                    uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
-                    if uri is None:
-                        out_name = f"{stem}_{stamp}{ext}"
-                        values.put(MediaColumns.DISPLAY_NAME, out_name)
-                        uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
-                    if uri is None:
-                        continue
-
-                    out_stream = resolver.openOutputStream(uri)
-                    if out_stream is None:
-                        continue
-                    with open(src, "rb") as f_in:
-                        while True:
-                            chunk = f_in.read(65536)
-                            if not chunk:
-                                break
-                            out_stream.write(chunk)
-                    out_stream.flush()
-                    out_stream.close()
-
-                    done_values = ContentValues()
-                    done_values.put(MediaColumns.IS_PENDING, 0)
-                    resolver.update(uri, done_values, None, None)
-                    saved.append(f"Download/KhmerDubStudio/{out_name}")
-                except Exception as e:
-                    if uri is not None:
-                        try:
-                            resolver.delete(uri, None, None)
-                        except Exception:
-                            pass
-                    if log_cb:
-                        log_cb(f"MediaStore export failed for {name}: {e}")
-            return saved
+        context = PythonActivity.mActivity
     except Exception as e:
+        msg = f"Android context unavailable: {e}"
         if log_cb:
-            log_cb(f"MediaStore unavailable ({e}); trying legacy Download path.")
-
-    try:
-        from android.storage import primary_external_storage_path
-        pub_dir = os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio")
-        os.makedirs(pub_dir, exist_ok=True)
-    except Exception as e:
-        if log_cb:
-            log_cb(f"Note: Could not access Download folder ({e}); files remain in app folder.")
-        return []
+            log_cb(msg)
+        return [], [msg], []
 
     for src in file_paths:
-        if not src or not os.path.isfile(src):
+        if not src or not os.path.isfile(src) or os.path.getsize(src) == 0:
             continue
         name = os.path.basename(src)
         stem, ext = os.path.splitext(name)
-        dst = os.path.join(pub_dir, name)
+        ext_low = ext.lower()
+        is_video = ext_low in (".mp4", ".mov", ".mkv")
+        mime_type = _mime_for_file(src)
+
+        # 1. Android 10/11+ Scoped Storage: MediaStore
         try:
-            shutil.copy2(src, dst)
-            saved.append(dst)
+            loc, uri_str = _export_single_mediastore(context, src, name, mime_type, is_video)
+            if loc:
+                saved.append(loc)
+                if is_video and uri_str:
+                    video_uris.append(uri_str)
+                continue
         except Exception:
-            dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
+            # Retry once with a unique timestamped filename in case a previous entry blocks overwrite
             try:
-                shutil.copy2(src, dst2)
-                saved.append(dst2)
+                uniq_name = f"{stem}_{stamp}{ext}"
+                loc, uri_str = _export_single_mediastore(context, src, uniq_name, mime_type, is_video)
+                if loc:
+                    saved.append(loc)
+                    if is_video and uri_str:
+                        video_uris.append(uri_str)
+                    continue
             except Exception as e2:
-                if log_cb:
-                    log_cb(f"Note: Could not copy {name} to Download ({e2}).")
-    return saved
+                warnings.append(f"MediaStore export warning for {name}: {e2}")
+
+        # 2. Fallback for Android 9 and below (or if MediaStore fails)
+        try:
+            from android.storage import primary_external_storage_path
+            folder_name = "Movies" if is_video else "Download"
+            pub_dir = os.path.join(primary_external_storage_path(), folder_name, "KhmerDubStudio")
+            os.makedirs(pub_dir, exist_ok=True)
+            dst = os.path.join(pub_dir, name)
+            try:
+                shutil.copy2(src, dst)
+            except PermissionError:
+                dst = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
+                shutil.copy2(src, dst)
+            _scan_media_file(context, dst, mime_type)
+            saved.append(f"{folder_name}/KhmerDubStudio/{os.path.basename(dst)}")
+        except Exception as e:
+            msg = f"Could not export {name} ({e}); file saved in app folder."
+            warnings.append(msg)
+            if log_cb:
+                log_cb(msg)
+
+    return saved, warnings, video_uris
+
+
+def _open_video_uri(uri_str):
+    """Open a MediaStore content:// video URI in the device's default video player."""
+    if platform != "android" or not uri_str:
+        return False
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(Uri.parse(str(uri_str)), "video/mp4")
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        PythonActivity.mActivity.startActivity(intent)
+        return True
+    except Exception:
+        return False
 
 
 class KhmerDubApp(App):
@@ -354,6 +441,7 @@ class KhmerDubApp(App):
 
         root = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
 
+        # Header
         header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         header.add_widget(Label(
             text="[b]KhmerDub Studio Mobile[/b]",
@@ -365,12 +453,14 @@ class KhmerDubApp(App):
         ))
         root.add_widget(header)
 
+        # Scrollable main form
         scroll = ScrollView(do_scroll_x=False)
         body = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=(0, dp(2)))
         body.bind(minimum_height=body.setter("height"))
         scroll.add_widget(body)
         root.add_widget(scroll)
 
+        # 1. Multi-Video Queue card
         body.add_widget(self._section_label("1. Video Files Queue (.mp4 / .mov / .mkv)"))
         vid_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.video_input = TextInput(
@@ -417,6 +507,7 @@ class KhmerDubApp(App):
         )
         body.add_widget(self.video_queue_box)
 
+        # 1B. Offline Whisper.cpp (No API Key) vs Gemini Transcribe
         body.add_widget(self._section_label("1B. Transcribe Engine (Offline Whisper = No API Key)"))
         init_tr_eng = saved.get("transcribe_engine", TRANSCRIBE_ENGINES[0])
         if init_tr_eng not in TRANSCRIBE_ENGINES:
@@ -466,6 +557,7 @@ class KhmerDubApp(App):
         w_row.add_widget(btn_dl_model)
         body.add_widget(w_row)
 
+        # 2. Google Gemini API Key & Model (optional for offline Whisper / free Google Translate)
         body.add_widget(self._section_label("2. Google Gemini API Key & Model (Optional)"))
         self.api_key_input = TextInput(
             text=saved.get("api_key", ""),
@@ -501,6 +593,7 @@ class KhmerDubApp(App):
         model_row.add_widget(btn_save_cfg)
         body.add_widget(model_row)
 
+        # 3. Translation & Voice options
         body.add_widget(self._section_label("3. Translate & Voice Options"))
         init_engine = saved.get("engine", TRANSLATION_ENGINES[0])
         if init_engine not in TRANSLATION_ENGINES:
@@ -561,6 +654,7 @@ class KhmerDubApp(App):
         ))
         body.add_widget(keep_alive_row)
 
+        # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         self.btn_auto_batch = Button(
             text="Auto Run Batch (All Videos)",
@@ -593,6 +687,7 @@ class KhmerDubApp(App):
         batch_row.add_widget(merge_wrap)
         body.add_widget(batch_row)
 
+        # 5. Status only (no script editors or log viewer)
         self.status_label = Label(
             text="Ready.",
             size_hint_y=None,
@@ -606,9 +701,7 @@ class KhmerDubApp(App):
         return root
 
     def on_stop(self):
-        self.engine.cancel()
-        if hasattr(self, "keep_alive") and self.keep_alive is not None:
-            self.keep_alive.release()
+        self.keep_alive.release()
 
     def _section_label(self, text):
         return Label(
@@ -717,7 +810,7 @@ class KhmerDubApp(App):
     def _set_status_threadsafe(self, msg):
         Clock.schedule_once(lambda *_: setattr(self.status_label, "text", str(msg)))
 
-    def _show_popup(self, title, message):
+    def _show_popup(self, title, message, video_uri=None):
         def _open(*_):
             box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
             msg_box = TextInput(
@@ -729,16 +822,24 @@ class KhmerDubApp(App):
                 foreground_color=get_color_from_hex("#f8fafc"),
             )
             box.add_widget(msg_box)
+            btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+            popup = Popup(title=str(title), content=box, size_hint=(0.92, 0.58))
+            if video_uri and platform == "android":
+                btn_play = Button(
+                    text="Watch Video",
+                    background_color=get_color_from_hex("#10b981"),
+                    bold=True,
+                )
+                btn_play.bind(on_release=lambda *_: _open_video_uri(video_uri))
+                btn_row.add_widget(btn_play)
             btn_ok = Button(
                 text="OK",
-                size_hint_y=None,
-                height=dp(42),
                 background_color=get_color_from_hex("#3b82f6"),
                 bold=True,
             )
-            box.add_widget(btn_ok)
-            popup = Popup(title=str(title), content=box, size_hint=(0.92, 0.55))
             btn_ok.bind(on_release=popup.dismiss)
+            btn_row.add_widget(btn_ok)
+            box.add_widget(btn_row)
             popup.open()
         Clock.schedule_once(_open)
 
@@ -802,11 +903,14 @@ class KhmerDubApp(App):
         def _worker():
             rendered_mp4s = []
             exported_all = []
+            export_warnings = []
+            exported_video_uris = []
             try:
                 total = len(videos)
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
 
+                    # 1. Transcribe
                     self._set_status_threadsafe(f"[{idx}/{total}] Transcribing {vname}...")
                     if "Offline" in tr_eng:
                         orig = self.engine.transcribe_video_offline(
@@ -819,6 +923,7 @@ class KhmerDubApp(App):
                     else:
                         orig = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
 
+                    # 2. Translate
                     self._set_status_threadsafe(f"[{idx}/{total}] Translating {vname}...")
                     km = self.engine.translate_with_google(
                         orig,
@@ -828,6 +933,7 @@ class KhmerDubApp(App):
                         style_name=style,
                     )
 
+                    # 3. Render
                     self._set_status_threadsafe(f"[{idx}/{total}] Rendering {vname}...")
                     res = self.engine.render_dub(
                         video_path=vid,
@@ -838,9 +944,12 @@ class KhmerDubApp(App):
                     )
                     if res.get("video"):
                         rendered_mp4s.append(res["video"])
-                    exported_all.extend(_export_to_public_downloads(
+                    saved, warns, uris = _export_to_public_downloads(
                         [res.get("video"), res.get("audio"), res.get("srt")],
-                    ))
+                    )
+                    exported_all.extend(saved)
+                    export_warnings.extend(warns)
+                    exported_video_uris.extend(uris)
 
                 merged_path = None
                 if merge_all and len(rendered_mp4s) >= 2:
@@ -848,15 +957,24 @@ class KhmerDubApp(App):
                     first_stem = os.path.splitext(os.path.basename(videos[0]))[0]
                     merged_target = os.path.join(out_dir, f"{first_stem}_merged_{len(rendered_mp4s)}vids_khmer.mp4")
                     merged_path = self.engine.merge_videos(rendered_mp4s, merged_target)
-                    exported_all.extend(_export_to_public_downloads([merged_path]))
+                    saved, warns, uris = _export_to_public_downloads([merged_path])
+                    exported_all.extend(saved)
+                    export_warnings.extend(warns)
+                    exported_video_uris.extend(uris)
 
                 summary_lines = [f"Completed {len(rendered_mp4s)}/{total} video(s)!"]
-                if merged_path:
-                    summary_lines.append(f"\nMerged video:\n{merged_path}")
                 if exported_all:
-                    summary_lines.append("\nCopied to Download/KhmerDubStudio:\n" + "\n".join(os.path.basename(p) for p in exported_all[-8:]))
+                    summary_lines.append("\nSaved to Gallery / Downloads:\n" + "\n".join(exported_all[-8:]))
+                elif rendered_mp4s:
+                    summary_lines.append("\nSaved in app folder:\n" + "\n".join(rendered_mp4s[-4:]))
+                if merged_path:
+                    summary_lines.append(f"\nMerged video:\n{os.path.basename(merged_path)}")
+                if export_warnings:
+                    summary_lines.append("\nNotes:\n" + "\n".join(export_warnings[-3:]))
+
+                last_video_uri = exported_video_uris[-1] if exported_video_uris else None
                 self._set_status_threadsafe(f"Auto Batch done! ({len(rendered_mp4s)}/{total})")
-                self._show_popup("Auto Batch Done", "\n".join(summary_lines))
+                self._show_popup("Auto Batch Done", "\n".join(summary_lines), video_uri=last_video_uri)
             except InterruptedError:
                 self._set_status_threadsafe("Auto Batch cancelled.")
             except Exception as e:
