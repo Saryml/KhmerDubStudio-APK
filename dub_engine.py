@@ -1200,8 +1200,7 @@ class KhmerDubEngine:
                         "-f", "s16le", "-acodec", "pcm_s16le",
                         "-ar", str(sr), "-ac", "1", "pipe:1",
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 pcm = proc.stdout
                 if not pcm:
                     continue
@@ -1243,8 +1242,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
             else:
@@ -1255,8 +1253,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
 
@@ -1296,8 +1293,7 @@ class KhmerDubEngine:
                             "-shortest", "-movflags", "+faststart",
                             out_mp4,
                         ],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    )
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 if res.returncode != 0:
                     raise RuntimeError(f"FFmpeg merge failed: {res.stderr.decode('utf-8', errors='replace')[-250:]}")
 

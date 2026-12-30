@@ -44,13 +44,44 @@ from dub_engine import (
     WHISPER_MODEL_OPTIONS,
 )
 
-# Replace Kivy's default font, which has no Khmer characters
+# Replace Kivy's default font with Khmer + optional Chinese (CJK) font support
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_KHMER_REG = os.path.join(_APP_DIR, "NotoSansKhmer-Regular.ttf")
+_KHMER_BOLD = os.path.join(_APP_DIR, "NotoSansKhmer-Bold.ttf")
 LabelBase.register(
     name="Roboto",
-    fn_regular=os.path.join(_APP_DIR, "NotoSansKhmer-Regular.ttf"),
-    fn_bold=os.path.join(_APP_DIR, "NotoSansKhmer-Bold.ttf"),
+    fn_regular=_KHMER_REG,
+    fn_bold=_KHMER_BOLD,
 )
+
+def _find_china_font():
+    for fname in (
+        "NotoSansSC-Regular.ttf",
+        "NotoSansCJKsc-Regular.otf",
+        "NotoSansSC[wght].ttf",
+        "PingFang.ttc",
+        "DroidSansFallback.ttf",
+    ):
+        p = os.path.join(_APP_DIR, fname)
+        if os.path.isfile(p):
+            return p
+    for sys_p in (
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/DroidSansFallback.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simsun.ttc",
+    ):
+        if os.path.isfile(sys_p):
+            return sys_p
+    return None
+
+CHINA_FONT_PATH = _find_china_font()
+if CHINA_FONT_PATH:
+    LabelBase.register(
+        name="ChinaFont",
+        fn_regular=CHINA_FONT_PATH,
+        fn_bold=CHINA_FONT_PATH,
+    )
 
 Window.clearcolor = get_color_from_hex("#090d16")
 
@@ -120,8 +151,12 @@ class AndroidKeepAlive:
             LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
             activity = PythonActivity.mActivity
 
-            if self._wake_lock is not None and self._wake_lock.isHeld():
-                self._wake_lock.release()
+            if self._wake_lock is not None:
+                try:
+                    if self._wake_lock.isHeld():
+                        self._wake_lock.release()
+                except Exception:
+                    pass
 
             @run_on_ui_thread
             def _clear_flag():
