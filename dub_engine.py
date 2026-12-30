@@ -1111,27 +1111,6 @@ class KhmerDubEngine:
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
 
-    def _synth_google_tts_fallback(self, text, out_mp3, lang="km"):
-        """Fallback HTTPS Khmer TTS via Google Translate TTS when Edge-TTS WebSocket times out."""
-        clean = (text or "").strip()[:190]
-        if not clean:
-            return False
-        query = urllib.parse.urlencode({
-            "ie": "UTF-8",
-            "client": "tw-ob",
-            "tl": lang,
-            "q": clean,
-        })
-        url = f"https://translate.google.com/translate_tts?{query}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = resp.read()
-        if data and len(data) > 400:
-            with open(out_mp3, "wb") as f:
-                f.write(data)
-            return True
-        return False
-
     async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
         clean_text = sanitize_tts_text(text)
         if not clean_text:
@@ -1172,28 +1151,35 @@ class KhmerDubEngine:
                 if plan_idx < len(attempts_plan) - 1:
                     await asyncio.sleep(0.5)
 
-        # Fallback: HTTPS Google Translate Khmer TTS (works even when Edge WebSocket times out!)
-        try:
-            self._log(f"Edge-TTS ({type(last_err).__name__}: {last_err}); using Google Khmer TTS fallback...")
-            if self._synth_google_tts_fallback(khmer_only, out_mp3, lang="km"):
-                return
-        except Exception as ge:
-            last_err = f"Edge={type(last_err).__name__}: {last_err} | GoogleTTS={type(ge).__name__}: {ge}"
-
         detail = f"{type(last_err).__name__}: {last_err}" if isinstance(last_err, Exception) else str(last_err)
         raise RuntimeError(f"Edge-TTS failed: {detail}")
 
     def _get_media_duration(self, path):
         ffprobe = find_ffprobe()
-        if not ffprobe:
+        if ffprobe:
+            try:
+                res = subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", path],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
+                )
+                return max(0.0, float((res.stdout or "0").strip()))
+            except Exception:
+                pass
+        # No ffprobe on this device: read the "Duration:" line that ffmpeg prints
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
             return 0.0
         try:
             res = subprocess.run(
-                [ffprobe, "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
+                [ffmpeg, "-hide_banner", "-i", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, env=_bundled_env(),
             )
-            return max(0.0, float((res.stdout or "0").strip()))
+            found = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
+            if not found:
+                return 0.0
+            hours, minutes, seconds = found.groups()
+            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
         except Exception:
             return 0.0
 
@@ -1307,6 +1293,7 @@ class KhmerDubEngine:
             vid_dur = self._get_media_duration(video_path) if has_video else 0.0
             max_end = max(e for _, _, e in clips)
             total_dur = max(vid_dur, max_end + 1.0, 1.0)
+            self._log(f"Video length: {vid_dur:.1f}s, last Khmer line ends at {max_end:.1f}s")
 
             sr = 24000
             total_samples = int(round(total_dur * sr))
@@ -1407,7 +1394,7 @@ class KhmerDubEngine:
                     "-vf", f"subtitles='{esc_srt}':fontsdir='{fonts_dir}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-c:a", "copy", "-shortest", "-movflags", "+faststart",
+                    "-c:a", "copy", "-movflags", "+faststart",
                     out_mp4,
                 ]
             else:
@@ -1415,7 +1402,7 @@ class KhmerDubEngine:
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "copy", "-c:a", "copy",
-                    "-shortest", "-movflags", "+faststart",
+                    "-movflags", "+faststart",
                     out_mp4,
                 ]
             res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
@@ -1427,7 +1414,7 @@ class KhmerDubEngine:
                             ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                             "-map", "0:v:0", "-map", "1:a:0",
                             "-c:v", "copy", "-c:a", "copy",
-                            "-shortest", "-movflags", "+faststart",
+                            "-movflags", "+faststart",
                             out_mp4,
                         ],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
