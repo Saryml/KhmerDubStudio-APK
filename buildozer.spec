@@ -6,7 +6,7 @@ package.domain = com.khmerdub
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf,so
-version = 1.1.1
+version = 1.1.2
 
 requirements = python3,kivy,requests,urllib3,certifi,charset-normalizer,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,pyjnius
 
@@ -19,6 +19,7 @@ android.minapi = 24
 android.ndk = 25b
 android.archs = arm64-v8a
 android.sdk_path = /usr/local/lib/android/sdk
+android.skip_update = True
 android.accept_sdk_license = True
 android.allow_backup = True
 
