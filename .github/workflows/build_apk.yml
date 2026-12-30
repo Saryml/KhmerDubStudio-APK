@@ -15,6 +15,7 @@ jobs:
       YARL_NO_EXTENSIONS: "1"
       FROZENLIST_NO_EXTENSIONS: "1"
       PROPCACHE_NO_EXTENSIONS: "1"
+      PIP_CONSTRAINT: ${{ github.workspace }}/pip-constraints.txt
 
     steps:
       - name: Checkout repository
@@ -58,9 +59,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v4-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v6-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v4-
+            ${{ runner.os }}-buildozer-v6-
 
       - name: Install Buildozer & Cython
         run: |
@@ -74,43 +75,6 @@ jobs:
           sudo mkdir -p /usr/local/lib/android/sdk/tools/bin
           sudo ln -sf /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager /usr/local/lib/android/sdk/tools/bin/sdkmanager
           ls -la /usr/local/lib/android/sdk/tools/bin/sdkmanager
-
-      - name: Fix p4a Android wheel bug (skip duplicate charset_normalizer wheel)
-        run: |
-          P4A_DIR=".buildozer/android/platform/python-for-android"
-          if [ ! -d "$P4A_DIR" ]; then
-            mkdir -p .buildozer/android/platform
-            git clone --depth 1 -b master https://github.com/kivy/python-for-android.git "$P4A_DIR"
-          fi
-          python3 - << 'EOF'
-          from pathlib import Path
-          import re
-
-          p = Path(".buildozer/android/platform/python-for-android/pythonforandroid/build.py")
-          text = p.read_text()
-
-          if "SKIP_ANDROID_WHEEL_PATCH_V2" in text:
-              print("V2 patch already applied.")
-          else:
-              # Undo the previous v1 patch (even if restored from cache)
-              text = text.replace("# SKIP_ANDROID_WHEEL_PATCH\n", "")
-              text = text.replace("sed -i /android_/d requirements.txt && ", "")
-
-              # Only strip android_ wheel URLs right before installing requirements.txt
-              new_text, count = re.subn(
-                  r"((?:venv/bin/)?pip install[^\n'\"]*-r requirements\.txt)",
-                  r"if [ -f requirements.txt ]; then sed -i /android_/d requirements.txt; fi && \1",
-                  text,
-                  count=1,
-              )
-              if count == 1:
-                  p.write_text("# SKIP_ANDROID_WHEEL_PATCH_V2\n" + new_text)
-                  print("Patched build.py (V2) to skip conflicting Android wheels.")
-              else:
-                  # Still save the cleaned file if Cython's broken sed was removed
-                  p.write_text("# SKIP_ANDROID_WHEEL_PATCH_V2\n" + text)
-                  print("Cleaned old patch; no '-r requirements.txt' pip line found.")
-          EOF
 
       - name: Override outdated aiohttp recipe (pure Python 3.14.5)
         run: |
