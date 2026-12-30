@@ -7,6 +7,7 @@ Handles:
   4. SRT generation & timestamp-synced FFmpeg audio mixing / video muxing
 """
 
+import array
 import asyncio
 import base64
 import json
@@ -33,8 +34,10 @@ except ImportError:
 try:
     import certifi
 
-    _ssl_context = ssl.create_default_context()
-    _ssl_context.load_verify_locations(cafile=certifi.where())
+    _ca_bundle = certifi.where()
+    os.environ.setdefault("SSL_CERT_FILE", _ca_bundle)
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_bundle)
+    _ssl_context = ssl.create_default_context(cafile=_ca_bundle)
     urllib.request.install_opener(
         urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context))
     )
@@ -109,6 +112,17 @@ def strip_speaker_tag(text):
         tag = f"[{g}]" if g else None
         raw = SPEAKER_TAG_RE.sub("", raw).strip()
     return tag, raw
+
+
+
+def _clean_timed_line(line):
+    s = (line or "").strip()
+    if not s or s.startswith("```"):
+        return ""
+    # Strip markdown bullets, numbering, and bold markers around timestamps
+    s = re.sub(r"^(?:[-*•]+\s+|\d+[.)]\s+)", "", s)
+    s = s.replace("**", "").strip()
+    return s
 
 
 def parse_timed_lines(raw_text):
@@ -291,19 +305,18 @@ class KhmerDubEngine:
             raise RuntimeError("Failed to get Gemini upload URL.")
 
         with open(file_path, "rb") as f:
-            raw = f.read()
-        up_req = urllib.request.Request(
-            upload_url,
-            data=raw,
-            headers={
-                "Content-Length": str(file_size),
-                "X-Goog-Upload-Offset": "0",
-                "X-Goog-Upload-Command": "upload, finalize",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(up_req, timeout=180) as resp:
-            info = json.loads(resp.read().decode("utf-8", errors="replace"))
+            up_req = urllib.request.Request(
+                upload_url,
+                data=f,
+                headers={
+                    "Content-Length": str(file_size),
+                    "X-Goog-Upload-Offset": "0",
+                    "X-Goog-Upload-Command": "upload, finalize",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(up_req, timeout=180) as resp:
+                info = json.loads(resp.read().decode("utf-8", errors="replace"))
         file_obj = info.get("file") or info
         file_uri = file_obj.get("uri")
         file_name = file_obj.get("name")
@@ -402,8 +415,8 @@ class KhmerDubEngine:
             result = self._call_gemini_rest(api_key, model_name, contents, timeout=240)
             cleaned_lines = []
             for ln in result.splitlines():
-                s = ln.strip()
-                if s and not s.startswith("```") and TIMED_LINE_RE.match(s):
+                s = _clean_timed_line(ln)
+                if s and TIMED_LINE_RE.match(s):
                     cleaned_lines.append(s)
             output = "\n".join(cleaned_lines).strip()
             if not output:
@@ -512,11 +525,31 @@ class KhmerDubEngine:
             )
             contents = [{"role": "user", "parts": [{"text": prompt}]}]
             resp = self._call_gemini_rest(api_key, model_name, contents, system_instruction=sys_inst, timeout=120)
+            matched_batch = []
             for ln in resp.splitlines():
-                s = ln.strip()
-                if s and not s.startswith("```") and TIMED_LINE_RE.match(s):
-                    all_out.append(normalize_khmer_terms(s))
-        return "\n".join(all_out)
+                s = _clean_timed_line(ln)
+                if s and TIMED_LINE_RE.match(s):
+                    matched_batch.append(normalize_khmer_terms(s))
+            if matched_batch:
+                all_out.extend(matched_batch)
+            else:
+                # Fallback: keep raw lines paired with original timestamps if Gemini dropped formatting
+                raw_lines = [_clean_timed_line(ln) for ln in resp.splitlines() if _clean_timed_line(ln)]
+                if len(raw_lines) == len(batch):
+                    for orig_ln, new_ln in zip(batch, raw_lines):
+                        om = TIMED_LINE_RE.match(orig_ln)
+                        if om:
+                            tag, _ = strip_speaker_tag(om.group(3))
+                            all_out.append(
+                                f"[{om.group(1).strip()} - {om.group(2).strip()}] "
+                                f"{tag + ' ' if tag else ''}{normalize_khmer_terms(new_ln)}"
+                            )
+                else:
+                    self._log(f"Gemini batch {start_i + 1}-{end_i} returned unexpected format: {resp[:200]}")
+        out_str = "\n".join(all_out).strip()
+        if not out_str:
+            raise RuntimeError("Translation returned empty output. Check API key, quota, or switch to Google Translate (Free).")
+        return out_str
 
     # ---------- Step 3: Edge-TTS + FFmpeg Render ----------
     def _pick_voice(self, body, voice_mode, idx):
@@ -590,6 +623,7 @@ class KhmerDubEngine:
 
         # Synthesize all Edge-TTS clips
         clips = []
+        last_tts_err = None
         total = len(entries)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -606,13 +640,15 @@ class KhmerDubEngine:
                     if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                         clips.append((mp3_p, s_sec, e_sec))
                 except Exception as err:
+                    last_tts_err = err
                     self._log(f"TTS line #{idx} warning: {err}")
         finally:
             loop.close()
 
         if not clips:
             shutil.rmtree(work_dir, ignore_errors=True)
-            raise RuntimeError("No TTS audio clips could be generated. Check internet connection.")
+            detail = f" ({last_tts_err})" if last_tts_err else ""
+            raise RuntimeError(f"No TTS audio clips could be generated{detail}. Check internet connection.")
 
         ffmpeg_bin = find_ffmpeg()
         if not ffmpeg_bin:
@@ -653,7 +689,6 @@ class KhmerDubEngine:
                 usable = min((len(pcm) // 2) * 2, len(buf) - start_byte)
                 if usable <= 0:
                     continue
-                import array
                 a_new = array.array("h")
                 a_new.frombytes(pcm[:usable])
                 a_old = array.array("h")
@@ -681,7 +716,7 @@ class KhmerDubEngine:
                     f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a1];"
                     f"[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
                 )
-                subprocess.run(
+                res_a = subprocess.run(
                     [
                         ffmpeg_bin, "-y", "-i", video_path, "-i", voice_wav,
                         "-filter_complex", fc, "-map", "[aout]",
@@ -690,9 +725,11 @@ class KhmerDubEngine:
                     ],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
+                if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
+                    raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
             else:
                 self._status("Encoding Khmer audio (.m4a)...")
-                subprocess.run(
+                res_a = subprocess.run(
                     [
                         ffmpeg_bin, "-y", "-i", voice_wav,
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
@@ -700,14 +737,16 @@ class KhmerDubEngine:
                     ],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
+                if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
+                    raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
 
             if not (video_path and os.path.exists(video_path)):
                 return {"srt": srt_path, "audio": out_m4a, "video": None}
 
             self._status("Merging dubbed audio into video...")
             if burn_subtitles:
-                esc_srt = srt_path.replace("\\", "/").replace(":", "\\:")
-                fonts_dir = os.path.dirname(os.path.abspath(__file__))
+                esc_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                fonts_dir = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                 cmd_v = [
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                     "-vf", f"subtitles='{esc_srt}':fontsdir='{fonts_dir}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
