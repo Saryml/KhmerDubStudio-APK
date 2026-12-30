@@ -272,6 +272,15 @@ def _android_native_lib_dir():
         return ""
 
 
+def _bundled_env():
+    env = os.environ.copy()
+    native_dir = _android_native_lib_dir()
+    if native_dir:
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{native_dir}:{prev}" if prev else native_dir
+    return env
+
+
 def _find_bundled_binary(name):
     native_dir = _android_native_lib_dir()
     if native_dir:
@@ -482,10 +491,16 @@ class KhmerDubEngine:
                     err_text = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
                     last_err = f"Gemini HTTP {e.code} ({cur_model}): {err_text[:280]}"
 
-                    # Retry without thinkingConfig if model rejects it
-                    if e.code == 400 and "thinking" in err_text.lower() and "thinkingConfig" in payload.get("generationConfig", {}):
+                    # Retry WITHOUT thinkingConfig on ANY HTTP 400 (some Gemini 3.x models return generic INVALID_ARGUMENT)
+                    if e.code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
+                        self._log(f"Gemini 400 on {cur_model}; retrying without thinkingConfig...")
                         payload["generationConfig"].pop("thinkingConfig", None)
                         continue
+
+                    # If still 400, try next model before failing
+                    if e.code == 400 and m_idx < len(models_to_try):
+                        self._log(f"Gemini 400 on {cur_model}; trying next model...")
+                        break
 
                     # Auto-switch on 404 (deprecated/unavailable model) & discover live models
                     if e.code == 404:
@@ -665,7 +680,7 @@ class KhmerDubEngine:
                 "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
                 wav_path,
             ]
-            proc_ff = subprocess.run(cmd_ff, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc_ff = subprocess.run(cmd_ff, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
             if proc_ff.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
                 err_ff = proc_ff.stderr.decode("utf-8", errors="replace").strip()[-240:]
                 raise RuntimeError(f"FFmpeg WAV extraction failed: {err_ff}")
@@ -683,7 +698,7 @@ class KhmerDubEngine:
                 "-osrt",
                 "-of", out_prefix,
             ]
-            proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
             raw_srt = ""
             if os.path.exists(out_srt) and os.path.getsize(out_srt) > 0:
                 with open(out_srt, "r", encoding="utf-8", errors="replace") as f:
@@ -732,7 +747,7 @@ class KhmerDubEngine:
                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
                 extracted_m4a,
             ]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
             if proc.returncode == 0 and os.path.exists(extracted_m4a) and os.path.getsize(extracted_m4a) > 500:
                 extracted_mp3 = extracted_m4a
                 media_path = extracted_m4a
@@ -747,7 +762,7 @@ class KhmerDubEngine:
                     "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
                     extracted_wav,
                 ]
-                proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
                 if proc_w.returncode == 0 and os.path.exists(extracted_wav) and os.path.getsize(extracted_wav) > 500:
                     extracted_mp3 = extracted_wav
                     media_path = extracted_wav
@@ -1060,7 +1075,7 @@ class KhmerDubEngine:
             res = subprocess.run(
                 [ffprobe, "-v", "error", "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
             )
             return max(0.0, float((res.stdout or "0").strip()))
         except Exception:
@@ -1269,7 +1284,7 @@ class KhmerDubEngine:
                     "-shortest", "-movflags", "+faststart",
                     out_mp4,
                 ]
-            res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
             if res.returncode != 0:
                 if burn_subtitles:
                     self._log("Subtitle burn failed; retrying fast stream-copy merge...")
