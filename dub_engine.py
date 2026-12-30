@@ -1229,12 +1229,11 @@ class KhmerDubEngine:
 
         # Synthesize all Edge-TTS clips with 4-step fallback + retry pass
         clips_map = {}
-        failed_items = []
-        last_tts_err = None
         total = len(entries)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
+            pending = []
             for idx, (s_sec, e_sec, body) in enumerate(entries, start=1):
                 self._check_cancel()
                 voice, clean_txt = self._pick_voice(body, voice_mode, idx - 1)
@@ -1244,39 +1243,44 @@ class KhmerDubEngine:
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
                 is_f = (voice == FEMALE_VOICE_ID)
                 tts_rate, tts_pitch, _ = _compute_smart_tts_rate(clean_txt, max(0.30, e_sec - s_sec), smart_rate_mode, is_female=is_f)
-                self._status(f"Generating Khmer TTS ({idx}/{total}, {tts_rate}/{tts_pitch})...")
-                try:
-                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch))
-                    if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
-                        clips_map[idx] = (mp3_p, s_sec, e_sec)
-                except Exception as err:
-                    last_tts_err = err
-                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch))
-                    self._log(f"TTS line #{idx} warning: {err}")
 
-            # Sequential retry pass for any failed clips
-            if failed_items:
-                self._log(f"Retrying {len(failed_items)} failed TTS line(s)...")
-                time.sleep(1.0)
-                for idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch in failed_items:
+                pending.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch))
+
+            # Round 1 tries every line once. Failed lines are skipped, then
+            # retried in later rounds until all succeed; Stop cancels.
+            total_lines = len(pending)
+            round_no = 0
+            while pending:
+                round_no += 1
+                failed = []
+                for item in pending:
+                    idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch = item
                     self._check_cancel()
-                    self._status(f"Retrying TTS line #{idx}...")
+                    self._status(f"Khmer TTS line #{idx}, round {round_no} ({len(clips_map)}/{total_lines} done)...")
                     try:
                         loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
-                            self._log(f"TTS line #{idx} retry succeeded!")
-                    except Exception as err:
-                        last_tts_err = err
-                        self._log(f"TTS line #{idx} retry failed: {err}")
+                            continue
+                        err = RuntimeError("Empty audio file")
+                    except InterruptedError:
+                        raise
+                    except Exception as e:
+                        err = e
+                    self._log(f"TTS line #{idx} skipped for now: {err}")
+                    failed.append(item)
+                pending = failed
+                if pending:
+                    delay = min(30, 2 * round_no)
+                    self._log(f"Retrying {len(pending)} skipped line(s) in {delay}s (press Stop to cancel).")
+                    self.cancel_flag.wait(delay)
         finally:
             loop.close()
 
         clips = [clips_map[k] for k in sorted(clips_map.keys())]
         if not clips:
             shutil.rmtree(work_dir, ignore_errors=True)
-            detail = f" ({last_tts_err})" if last_tts_err else ""
-            raise RuntimeError(f"No TTS audio clips could be generated{detail}. Check internet connection.")
+            raise RuntimeError("No speakable Khmer text found in the transcript.")
 
         ffmpeg_bin = find_ffmpeg()
         self._log(f"FFmpeg binary: {ffmpeg_bin or 'NOT FOUND'}")
