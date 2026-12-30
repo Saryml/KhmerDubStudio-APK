@@ -196,7 +196,6 @@ def _compute_smart_tts_rate(text, slot_duration, smart_rate_mode=DEFAULT_SMART_R
 
 VOICE_MODES = [
     "Auto [M]/[F] (Piseth & Sreymom)",
-    "Alternating (Male/Female)",
     "Piseth Only (Male)",
     "Sreymom Only (Female)",
 ]
@@ -1105,8 +1104,6 @@ class KhmerDubEngine:
             return MALE_VOICE_ID, clean
         if "Sreymom Only" in voice_mode:
             return FEMALE_VOICE_ID, clean
-        if "Alternating" in voice_mode:
-            return (MALE_VOICE_ID if idx % 2 == 0 else FEMALE_VOICE_ID), clean
         if tag in ("[F]", "[YF]", "[OF]", "[BOPHA]"):
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean

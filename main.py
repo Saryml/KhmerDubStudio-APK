@@ -465,7 +465,7 @@ class KhmerDubApp(App):
         body.add_widget(self.style_spinner)
 
         self.voice_spinner = Spinner(
-            text=saved.get("voice_mode", VOICE_MODES[0]),
+            text=saved.get("voice_mode") if saved.get("voice_mode") in VOICE_MODES else VOICE_MODES[0],
             values=VOICE_MODES,
             size_hint_y=None,
             height=dp(40),
