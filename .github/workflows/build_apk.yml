@@ -64,6 +64,16 @@ jobs:
               fi
             done
             test -f "libs/$ABI/libffmpeg.so"
+            # Bundle libc++_shared.so from NDK so Android can link libffmpeg.so
+            NDK_PATH="/usr/local/lib/android/sdk/ndk/27.3.13750724"
+            if [ "$ABI" = "arm64-v8a" ]; then
+              TRIPLE="aarch64-linux-android"
+            else
+              TRIPLE="arm-linux-androideabi"
+            fi
+            LIBCXX="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$TRIPLE/libc++_shared.so"
+            cp "$LIBCXX" "libs/$ABI/libc++_shared.so"
+            chmod 755 "libs/$ABI/libc++_shared.so"
             ls -lh "libs/$ABI"
           done
 
@@ -78,6 +88,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI="$ABI" \
             -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
             -DWHISPER_BUILD_TESTS=OFF \
@@ -114,9 +125,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v12-${{ matrix.arch }}-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v13-${{ matrix.arch }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v12-${{ matrix.arch }}-
+            ${{ runner.os }}-buildozer-v13-${{ matrix.arch }}-
 
       - name: Install Buildozer & Cython
         run: |
