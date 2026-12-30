@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK (Bundled FFmpeg)
 
 on:
   push:
@@ -22,8 +22,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
+            git zip unzip curl openjdk-17-jdk python3-pip autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+
+      - name: Download & bundle Android arm64 FFmpeg (No Termux needed)
+        run: |
+          mkdir -p libs/arm64-v8a /tmp/ffmpeg_dl
+          curl -fSL "https://github.com/Tyrrrz/FFmpegBin/releases/latest/download/ffmpeg-android-arm64.zip" -o /tmp/ffmpeg_dl/ffmpeg.zip
+          unzip -o /tmp/ffmpeg_dl/ffmpeg.zip -d /tmp/ffmpeg_dl/extracted
+          FF_BIN=$(find /tmp/ffmpeg_dl/extracted -type f -name "ffmpeg" | head -n 1)
+          if [ -z "$FF_BIN" ]; then
+            echo "ERROR: ffmpeg binary not found in archive"
+            ls -laR /tmp/ffmpeg_dl/extracted
+            exit 1
+          fi
+          cp "$FF_BIN" libs/arm64-v8a/libffmpeg.so
+          chmod 755 libs/arm64-v8a/libffmpeg.so
+          FP_BIN=$(find /tmp/ffmpeg_dl/extracted -type f -name "ffprobe" | head -n 1 || true)
+          if [ -n "$FP_BIN" ]; then
+            cp "$FP_BIN" libs/arm64-v8a/libffprobe.so
+            chmod 755 libs/arm64-v8a/libffprobe.so
+          fi
+          ls -lh libs/arm64-v8a/
 
       - name: Cache Buildozer & Android SDK
         uses: actions/cache@v4
@@ -40,12 +60,17 @@ jobs:
           pip install --upgrade pip
           pip install buildozer cython==0.29.36
 
+      - name: Pre-install Android Build-Tools 34.0.0
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "build-tools;34.0.0" "platforms;android-34"
+
       - name: Build Debug APK
         run: buildozer -v android debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KhmerDubStudio-APK
+          name: KhmerDubStudio-APK-Standalone
           path: bin/*.apk
           if-no-files-found: error
