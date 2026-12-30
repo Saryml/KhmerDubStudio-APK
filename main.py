@@ -10,6 +10,7 @@ Core Workflow:
 import json
 import os
 import threading
+import traceback
 
 import certifi
 
@@ -67,18 +68,28 @@ def _request_android_permissions():
             pass
 
 
-def _default_output_dir():
+def _default_output_dir(fallback_dir=None):
+    candidates = []
     if platform == "android":
         try:
             from android.storage import primary_external_storage_path
-            out = os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio")
-            os.makedirs(out, exist_ok=True)
-            return out
+            candidates.append(os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio"))
         except Exception:
             pass
-    out = os.path.join(os.path.expanduser("~"), "KhmerDubStudio_Outputs")
-    os.makedirs(out, exist_ok=True)
-    return out
+    if fallback_dir:
+        candidates.append(os.path.join(fallback_dir, "outputs"))
+    candidates.append(os.path.join(os.path.expanduser("~"), "KhmerDubStudio_Outputs"))
+    for out in candidates:
+        try:
+            os.makedirs(out, exist_ok=True)
+            test_f = os.path.join(out, ".write_test")
+            with open(test_f, "w") as f:
+                f.write("ok")
+            os.remove(test_f)
+            return out
+        except Exception:
+            continue
+    return fallback_dir or "." 
 
 
 class KhmerDubApp(App):
@@ -290,14 +301,14 @@ class KhmerDubApp(App):
         root.add_widget(self.status_label)
 
         self.log_box = TextInput(
-            text="",
+            text="Log ready.\n",
             readonly=True,
             multiline=True,
             size_hint_y=None,
-            height=dp(96),
-            font_size="11sp",
+            height=dp(150),
+            font_size="12sp",
             background_color=get_color_from_hex("#0f172a"),
-            foreground_color=get_color_from_hex("#94a3b8"),
+            foreground_color=get_color_from_hex("#e2e8f0"),
         )
         root.add_widget(self.log_box)
 
@@ -379,10 +390,38 @@ class KhmerDubApp(App):
     def _set_status_threadsafe(self, msg):
         Clock.schedule_once(lambda *_: setattr(self.status_label, "text", str(msg)))
 
+    def _show_popup(self, title, message):
+        def _open(*_):
+            box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
+            msg_box = TextInput(
+                text=str(message),
+                readonly=True,
+                multiline=True,
+                font_size="12sp",
+                background_color=get_color_from_hex("#0f172a"),
+                foreground_color=get_color_from_hex("#f8fafc"),
+            )
+            box.add_widget(msg_box)
+            btn_ok = Button(
+                text="OK",
+                size_hint_y=None,
+                height=dp(42),
+                background_color=get_color_from_hex("#3b82f6"),
+                bold=True,
+            )
+            box.add_widget(btn_ok)
+            popup = Popup(title=str(title), content=box, size_hint=(0.92, 0.55))
+            btn_ok.bind(on_release=popup.dismiss)
+            popup.open()
+        Clock.schedule_once(_open)
+
     def _append_log_threadsafe(self, msg):
         def _add(*_):
-            self.log_box.text = (self.log_box.text + f"{msg}\n")[-4000:]
-            self.log_box.cursor = (len(self.log_box.text), 0)
+            self.log_box.text = (self.log_box.text + f"{msg}\n")[-6000:]
+            lines = self.log_box.text.split("\n")
+            last_row = max(0, len(lines) - 1)
+            self.log_box.cursor = (len(lines[-1]), last_row)
+            self.log_box.scroll_y = max(0, self.log_box.minimum_height - self.log_box.height)
         Clock.schedule_once(_add)
 
     def _stop_job(self, *_):
@@ -450,14 +489,23 @@ class KhmerDubApp(App):
     def _start_render(self, *_):
         if self.is_busy:
             return
-        vid = self.video_input.text.strip()
-        km_script = self.khmer_text.text.strip()
-        voice_mode = self.voice_spinner.text
-        burn = bool(self.burn_sub_cb.active)
-        out_dir = _default_output_dir()
-        self._save_config()
-        self.engine.reset_cancel()
-        self._set_busy(True)
+        try:
+            vid = self.video_input.text.strip()
+            km_script = self.khmer_text.text.strip()
+            voice_mode = self.voice_spinner.text
+            burn = bool(self.burn_sub_cb.active)
+            out_dir = _default_output_dir(fallback_dir=self.user_data_dir)
+            self._save_config()
+            self.engine.reset_cancel()
+            self._set_busy(True)
+            self._set_status_threadsafe("Starting Render...")
+            self._append_log_threadsafe(f"--- Render started (out: {out_dir}) ---")
+        except Exception as e:
+            err = f"Render setup error: {e}\n{traceback.format_exc()[-400:]}"
+            self._append_log_threadsafe(err)
+            self._set_status_threadsafe("Render setup failed.")
+            self._show_popup("Render Error", err)
+            return
 
         def _worker():
             try:
@@ -469,14 +517,20 @@ class KhmerDubApp(App):
                     burn_subtitles=burn,
                 )
                 if res.get("video"):
-                    self._set_status_threadsafe(f"Done! Saved: {os.path.basename(res['video'])}")
+                    msg = f"Saved video: {res['video']}"
+                    self._set_status_threadsafe(f"Done! {os.path.basename(res['video'])}")
+                    self._show_popup("Render Done", msg)
                 else:
-                    self._set_status_threadsafe("TTS/SRT saved (install FFmpeg for MP4 merge).")
+                    msg = f"TTS/SRT saved in: {out_dir}\n(FFmpeg did not merge video.)"
+                    self._set_status_threadsafe("TTS/SRT saved (no MP4 merge).")
+                    self._show_popup("Render Partial", msg)
             except InterruptedError:
                 self._set_status_threadsafe("Cancelled.")
             except Exception as e:
-                self._append_log_threadsafe(f"ERROR Render: {e}")
+                err = f"ERROR Render: {e}\n{traceback.format_exc()[-500:]}"
+                self._append_log_threadsafe(err)
                 self._set_status_threadsafe("Render failed.")
+                self._show_popup("Render Error", err)
             finally:
                 self._set_busy(False)
 

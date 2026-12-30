@@ -262,12 +262,56 @@ class KhmerDubEngine:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except urllib.error.HTTPError as e:
-            err_text = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-            raise RuntimeError(f"Gemini HTTP {e.code}: {err_text[:280]}")
+        models_to_try = [model]
+        for fallback in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+            if fallback not in models_to_try:
+                models_to_try.append(fallback)
+
+        body = None
+        last_err = None
+        for m_idx, cur_model in enumerate(models_to_try):
+            cur_url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{urllib.parse.quote(cur_model, safe='')}:generateContent?key={urllib.parse.quote(clean_key, safe='')}"
+            )
+            for attempt in range(3):
+                self._check_cancel()
+                cur_req = urllib.request.Request(
+                    cur_url,
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(cur_req, timeout=timeout) as resp:
+                        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    break
+                except urllib.error.HTTPError as e:
+                    err_text = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+                    last_err = f"Gemini HTTP {e.code} ({cur_model}): {err_text[:280]}"
+                    if e.code in (429, 503):
+                        wait_s = 0.0
+                        try:
+                            ra = e.headers.get("Retry-After") if e.headers else None
+                            if ra:
+                                wait_s = min(30.0, float(ra))
+                        except (TypeError, ValueError):
+                            pass
+                        if wait_s <= 0:
+                            wait_s = 4.0 * (2 ** attempt)
+                        if attempt < 2:
+                            self._status(f"Rate limited (429). Retrying in {int(wait_s)}s...")
+                            self._log(f"Gemini {e.code} on {cur_model}; retrying in {int(wait_s)}s ({attempt + 1}/3)...")
+                            time.sleep(wait_s)
+                            continue
+                        if m_idx < len(models_to_try) - 1:
+                            self._log(f"Quota/429 on {cur_model}; switching to {models_to_try[m_idx + 1]}...")
+                            break
+                    raise RuntimeError(last_err)
+            if body is not None:
+                break
+        if body is None:
+            raise RuntimeError(last_err or "Gemini request failed.")
 
         parts_out = []
         for cand in body.get("candidates") or []:
@@ -443,11 +487,22 @@ class KhmerDubEngine:
         })
         url = f"https://translate.googleapis.com/translate_a/single?{query}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
-            return "".join(p[0] for p in parsed[0] if isinstance(p, list) and p and isinstance(p[0], str)).strip()
-        return text
+        for attempt in range(4):
+            self._check_cancel()
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                    return "".join(p[0] for p in parsed[0] if isinstance(p, list) and p and isinstance(p[0], str)).strip()
+                return text
+            except urllib.error.HTTPError as e:
+                if e.code in (429, 503) and attempt < 3:
+                    wait_s = 2.5 * (2 ** attempt)
+                    self._status(f"Google Translate 429 — retrying in {wait_s:.0f}s...")
+                    self._log(f"Google Translate HTTP {e.code}; waiting {wait_s:.0f}s ({attempt + 1}/4)...")
+                    time.sleep(wait_s)
+                    continue
+                raise
 
     def translate_with_google(
         self,
@@ -475,10 +530,8 @@ class KhmerDubEngine:
         use_free_gtx = "Free" in (engine_name or "")
         if use_free_gtx:
             self._status("Translating via Google Translate (Free)...")
-            out_lines = []
-            total = len(lines)
-            for idx, ln in enumerate(lines, start=1):
-                self._check_cancel()
+            parsed_items = []
+            for ln in lines:
                 m = TIMED_LINE_RE.match(ln)
                 if not m:
                     continue
@@ -486,12 +539,32 @@ class KhmerDubEngine:
                 tag, body = strip_speaker_tag(raw_body)
                 if not body or SKIP_MARKER_RE.match(body):
                     continue
-                km = self._google_translate_free_line(body, source_lang="auto", target_lang="km")
-                km = normalize_khmer_terms(km)
-                prefix = f"[{s_str.strip()} - {e_str.strip()}] "
-                out_lines.append(f"{prefix}{tag + ' ' if tag else ''}{km}")
-                if idx == 1 or idx % 5 == 0 or idx == total:
-                    self._status(f"Google Translate: {idx}/{total} lines...")
+                parsed_items.append((s_str.strip(), e_str.strip(), tag, body))
+
+            out_lines = []
+            total = len(parsed_items)
+            chunk_size = 15
+            for start_i in range(0, total, chunk_size):
+                self._check_cancel()
+                chunk = parsed_items[start_i:start_i + chunk_size]
+                end_i = start_i + len(chunk)
+                self._status(f"Google Translate: {start_i + 1}-{end_i}/{total}...")
+                joined = "\n".join(item[3] for item in chunk)
+                translated_all = self._google_translate_free_line(joined, source_lang="auto", target_lang="km")
+                parts = [x.strip() for x in translated_all.splitlines()]
+                if len(parts) == len(chunk):
+                    for (s_str, e_str, tag, _), km in zip(chunk, parts):
+                        km = normalize_khmer_terms(km)
+                        out_lines.append(f"[{s_str} - {e_str}] {tag + ' ' if tag else ''}{km}")
+                else:
+                    # Fallback to single lines with polite delay to avoid 429
+                    for s_str, e_str, tag, body in chunk:
+                        self._check_cancel()
+                        km = normalize_khmer_terms(self._google_translate_free_line(body, source_lang="auto", target_lang="km"))
+                        out_lines.append(f"[{s_str} - {e_str}] {tag + ' ' if tag else ''}{km}")
+                        time.sleep(0.4)
+                if end_i < total:
+                    time.sleep(0.6)
             return "\n".join(out_lines)
 
         if not (api_key or "").strip():
