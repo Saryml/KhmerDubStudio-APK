@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -27,6 +28,18 @@ try:
     import edge_tts
 except ImportError:
     edge_tts = None
+
+# Android gives Python no CA certificates, so load certifi's into every urlopen call
+try:
+    import certifi
+
+    _ssl_context = ssl.create_default_context()
+    _ssl_context.load_verify_locations(cafile=certifi.where())
+    urllib.request.install_opener(
+        urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context))
+    )
+except ImportError:
+    pass
 
 MALE_VOICE_ID = "km-KH-PisethNeural"
 FEMALE_VOICE_ID = "km-KH-SreymomNeural"
