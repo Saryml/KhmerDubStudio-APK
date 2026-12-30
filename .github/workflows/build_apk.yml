@@ -88,21 +88,31 @@ jobs:
           import sys
 
           p = Path('.buildozer/android/platform/python-for-android/pythonforandroid/build.py')
-          text = p.read_text()
-          if "charset_normalizer_patched" in text:
+          lines = p.read_text().splitlines(keepends=True)
+          if any("charset_normalizer_patched" in line for line in lines):
               print("Already patched:", p)
               sys.exit(0)
-          needle = "venv/bin/pip install -v --target"
-          if needle not in text:
-              print("ERROR: Could not find pip install command in build.py")
+
+          marker = "Installing Python modules with pip"
+          idx = next((i for i, line in enumerate(lines) if marker in line), None)
+          if idx is None:
+              print("ERROR: Could not find marker in build.py. Lines mentioning requirements.txt:")
+              for i, line in enumerate(lines, 1):
+                  if "requirements.txt" in line:
+                      print(f"  {i}: {line.rstrip()}")
               sys.exit(1)
-          filter_cmd = (
-              "grep -viE 'charset[-_]normalizer.*android_.*\\.whl' requirements.txt "
-              "> requirements.tmp && mv requirements.tmp requirements.txt; "
-          )
-          text = text.replace(needle, filter_cmd + needle, 1)
-          p.write_text(text + "\n# charset_normalizer_patched\n")
-          print("Patched:", p)
+
+          indent = lines[idx][:len(lines[idx]) - len(lines[idx].lstrip())]
+          patch_lines = [
+              f"{indent}# charset_normalizer_patched: drop incompatible Android wheel URLs from requirements.txt\n",
+              f"{indent}with open('requirements.txt', 'r') as _rf:\n",
+              f"{indent}    _kept = [l for l in _rf if not ('charset' in l.lower() and 'android_' in l.lower() and '.whl' in l.lower())]\n",
+              f"{indent}with open('requirements.txt', 'w') as _rf:\n",
+              f"{indent}    _rf.writelines(_kept)\n",
+          ]
+          lines = lines[:idx] + patch_lines + lines[idx:]
+          p.write_text("".join(lines))
+          print(f"Patched {p} at line {idx + 1}")
           EOF
 
       - name: Build Debug APK
