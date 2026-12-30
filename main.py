@@ -21,6 +21,7 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.text import LabelBase
 from kivy.core.window import Window
 from kivy.metrics import dp
@@ -557,41 +558,39 @@ class KhmerDubApp(App):
         w_row.add_widget(btn_dl_model)
         body.add_widget(w_row)
 
-        # 2. Google Gemini API Key & Model (optional for offline Whisper / free Google Translate)
-        body.add_widget(self._section_label("2. Google Gemini API Key & Model (Optional)"))
-        self.api_key_input = TextInput(
-            text=saved.get("api_key", ""),
-            hint_text="AIza... (Required for Transcribe & Gemini Translate)",
-            multiline=False,
-            password=True,
-            size_hint_y=None,
-            height=dp(42),
-            background_color=get_color_from_hex("#0b1120"),
-            foreground_color=get_color_from_hex("#f8fafc"),
-        )
-        body.add_widget(self.api_key_input)
-
-        model_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        # 2. Google Gemini API Key (section title & model spinner hidden; key box is read-only, Paste + Save replaces old key)
         init_model = saved.get("model", DEFAULT_GEMINI_MODEL)
         if init_model not in GEMINI_MODELS:
             init_model = DEFAULT_GEMINI_MODEL
-        self.model_spinner = Spinner(
-            text=init_model,
-            values=GEMINI_MODELS,
-            background_color=get_color_from_hex("#1e293b"),
-            color=(1, 1, 1, 1),
+        self.gemini_model = init_model
+
+        key_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        self.api_key_input = TextInput(
+            text=saved.get("api_key", ""),
+            hint_text="Tap Paste + Save",
+            multiline=False,
+            password=True,
+            readonly=True,
+            disabled=True,
+            allow_copy=False,
+            use_bubble=False,
+            use_handles=False,
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#f8fafc"),
+            disabled_foreground_color=get_color_from_hex("#f8fafc"),
         )
-        btn_save_cfg = Button(
-            text="Save Key",
+        btn_paste_save = Button(
+            text="Paste + Save",
             size_hint_x=None,
-            width=dp(95),
+            width=dp(116),
             background_color=get_color_from_hex("#0284c7"),
             bold=True,
+            font_size="12sp",
         )
-        btn_save_cfg.bind(on_release=lambda *_: self._save_config())
-        model_row.add_widget(self.model_spinner)
-        model_row.add_widget(btn_save_cfg)
-        body.add_widget(model_row)
+        btn_paste_save.bind(on_release=self._paste_and_save_key)
+        key_row.add_widget(self.api_key_input)
+        key_row.add_widget(btn_paste_save)
+        body.add_widget(key_row)
 
         # 3. Translation & Voice options
         body.add_widget(self._section_label("3. Translate & Voice Options"))
@@ -724,10 +723,23 @@ class KhmerDubApp(App):
                 pass
         return {}
 
+    def _paste_and_save_key(self, *_):
+        try:
+            raw = Clipboard.paste() or ""
+        except Exception:
+            raw = ""
+        new_key = str(raw).strip().strip('"').strip("'").replace("\r", "").replace("\n", "")
+        if not new_key:
+            self._set_status_threadsafe("Clipboard is empty — nothing pasted.")
+            return
+        self.api_key_input.text = new_key
+        if self._save_config():
+            self._set_status_threadsafe("API Key pasted & saved!")
+
     def _save_config(self):
         data = {
             "api_key": self.api_key_input.text.strip(),
-            "model": self.model_spinner.text,
+            "model": self.gemini_model,
             "engine": self.engine_spinner.text,
             "style": self.style_spinner.text,
             "voice_mode": self.voice_spinner.text,
@@ -742,8 +754,10 @@ class KhmerDubApp(App):
             with open(self.config_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
             self._set_status_threadsafe("Settings saved.")
+            return True
         except Exception as e:
             self._show_popup("Save Error", f"Failed to save config: {e}")
+            return False
 
     def _refresh_video_queue_ui(self):
         if not self.video_paths:
@@ -889,7 +903,7 @@ class KhmerDubApp(App):
         trans_eng = self.engine_spinner.text
         style = self.style_spinner.text
         key = self.api_key_input.text.strip()
-        model = self.model_spinner.text
+        model = self.gemini_model
         voice_mode = self.voice_spinner.text
         burn = bool(self.burn_sub_cb.active)
         merge_all = bool(self.merge_all_cb.active)
