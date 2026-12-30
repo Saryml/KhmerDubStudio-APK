@@ -39,25 +39,25 @@ jobs:
             git zip unzip curl openjdk-17-jdk python3-pip autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
 
-      - name: Download & bundle Android arm64 FFmpeg (No Termux needed)
+      - name: Download & bundle Android FFmpeg (64-bit and 32-bit)
         run: |
-          mkdir -p libs/arm64-v8a /tmp/ffmpeg_dl
-          curl -fSL "https://github.com/Tyrrrz/FFmpegBin/releases/latest/download/ffmpeg-android-arm64.zip" -o /tmp/ffmpeg_dl/ffmpeg.zip
-          unzip -o /tmp/ffmpeg_dl/ffmpeg.zip -d /tmp/ffmpeg_dl/extracted
-          FF_BIN=$(find /tmp/ffmpeg_dl/extracted -type f -name "ffmpeg" | head -n 1)
-          if [ -z "$FF_BIN" ]; then
-            echo "ERROR: ffmpeg binary not found in archive"
-            ls -laR /tmp/ffmpeg_dl/extracted
-            exit 1
-          fi
-          cp "$FF_BIN" libs/arm64-v8a/libffmpeg.so
-          chmod 755 libs/arm64-v8a/libffmpeg.so
-          FP_BIN=$(find /tmp/ffmpeg_dl/extracted -type f -name "ffprobe" | head -n 1 || true)
-          if [ -n "$FP_BIN" ]; then
-            cp "$FP_BIN" libs/arm64-v8a/libffprobe.so
-            chmod 755 libs/arm64-v8a/libffprobe.so
-          fi
-          ls -lh libs/arm64-v8a/
+          set -e
+          for pair in arm64-v8a:arm64 armeabi-v7a:arm; do
+            ABI="${pair%:*}"
+            NAME="${pair#*:}"
+            mkdir -p "libs/$ABI" "/tmp/ff/$ABI"
+            curl -fSL "https://github.com/Tyrrrz/FFmpegBin/releases/latest/download/ffmpeg-android-$NAME.zip" -o "/tmp/ff/$ABI/ffmpeg.zip"
+            unzip -o "/tmp/ff/$ABI/ffmpeg.zip" -d "/tmp/ff/$ABI/x"
+            for tool in ffmpeg ffprobe; do
+              BIN=$(find "/tmp/ff/$ABI/x" -type f -name "$tool" | head -n 1)
+              if [ -n "$BIN" ]; then
+                cp "$BIN" "libs/$ABI/lib$tool.so"
+                chmod 755 "libs/$ABI/lib$tool.so"
+              fi
+            done
+            test -f "libs/$ABI/libffmpeg.so"
+            ls -lh "libs/$ABI"
+          done
 
       - name: Cache Buildozer & Android SDK
         uses: actions/cache@v4
@@ -65,9 +65,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v7-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v10-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v7-
+            ${{ runner.os }}-buildozer-v10-
 
       - name: Install Buildozer & Cython
         run: |
