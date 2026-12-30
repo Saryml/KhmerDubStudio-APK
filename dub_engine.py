@@ -128,6 +128,12 @@ VOICE_MODES = [
     "Sreymom Only (Female)",
 ]
 
+SMART_RATE_MODES = [
+    "Smart Rate (Auto Fit Slot)",
+    "Fast (+15%)",
+    "Normal (+0%)",
+]
+
 TIMED_LINE_RE = re.compile(r"^\[([^\[\]-]+)\s*-\s*([^\[\]]+)\]\s*(.+)$")
 SPEAKER_TAG_RE = re.compile(
     r"^(?:\s*\[(BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\]|\s*\((BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\)|\s*(BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\s*:)+\s*",
@@ -323,6 +329,7 @@ def _whisper_model_key(option_text):
 def _parse_srt_or_whisper_stdout(raw_text):
     """Convert SRT file content or whisper.cpp stdout lines into '[start - end] text' lines."""
     out = []
+    # Try SRT block format first
     blocks = re.split(r"\r?\n\s*\r?\n", (raw_text or "").strip())
     for blk in blocks:
         lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
@@ -344,6 +351,7 @@ def _parse_srt_or_whisper_stdout(raw_text):
     if out:
         return "\n".join(out)
 
+    # Fallback: whisper.cpp stdout format: [00:00:00.000 --> 00:00:02.500]  text
     for ln in (raw_text or "").splitlines():
         m = re.search(r"\[\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*\]\s*(.+)", ln)
         if m:
@@ -359,9 +367,10 @@ def _parse_srt_or_whisper_stdout(raw_text):
 
 
 class KhmerDubEngine:
-    def __init__(self, log_cb=None, status_cb=None):
+    def __init__(self, log_cb=None, status_cb=None, progress_cb=None):
         self.log_cb = log_cb or (lambda msg: None)
         self.status_cb = status_cb or (lambda msg: None)
+        self.progress_cb = progress_cb or (lambda pct, label="": None)
         self.cancel_flag = threading.Event()
         self._last_good_model = None
         self._cooldowns = {}
@@ -383,20 +392,12 @@ class KhmerDubEngine:
     def _status(self, msg):
         self.status_cb(msg)
 
-    @staticmethod
-    def _atomic_promote(tmp_path, final_path):
-        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
-            raise RuntimeError(f"Output file was not produced: {final_path}")
-        os.replace(tmp_path, final_path)
-
-    @staticmethod
-    def _cleanup_paths(*paths):
-        for p in paths:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+    def _progress(self, pct, label=""):
+        try:
+            clamped = max(0.0, min(100.0, float(pct)))
+            self.progress_cb(clamped, str(label or ""))
+        except Exception:
+            pass
 
     # ---------- Gemini REST Helpers (All models + Auto + Live Discovery) ----------
     def _discover_gemini_models(self, api_key, timeout=10):
@@ -504,15 +505,18 @@ class KhmerDubEngine:
                     err_text = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
                     last_err = f"Gemini HTTP {e.code} ({cur_model}): {err_text[:280]}"
 
+                    # Retry WITHOUT thinkingConfig on ANY HTTP 400 (some Gemini 3.x models return generic INVALID_ARGUMENT)
                     if e.code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
                         self._log(f"Gemini 400 on {cur_model}; retrying without thinkingConfig...")
                         payload["generationConfig"].pop("thinkingConfig", None)
                         continue
 
+                    # If still 400, try next model before failing
                     if e.code == 400 and m_idx < len(models_to_try):
                         self._log(f"Gemini 400 on {cur_model}; trying next model...")
                         break
 
+                    # Auto-switch on 404 (deprecated/unavailable model) & discover live models
                     if e.code == 404:
                         self._perm_skip.add(cur_model)
                         self._log(f"Model {cur_model} unavailable (404); trying next model...")
@@ -526,6 +530,7 @@ class KhmerDubEngine:
                                     models_to_try.append(m_live)
                         break
 
+                    # Retry briefly then fall back to next model on 429 / 503
                     if e.code in (429, 503):
                         self._cooldowns[cur_model] = time.monotonic() + (20.0 if e.code == 429 else 10.0)
                         if attempt == 0:
@@ -607,6 +612,7 @@ class KhmerDubEngine:
                 time.sleep(2)
         return file_uri
 
+
     # ---------- Step 1A: Offline Transcribe via bundled whisper.cpp (NO API KEY) ----------
     def get_whisper_model_path(self, model_option="tiny", model_dir=None):
         key = _whisper_model_key(model_option)
@@ -642,6 +648,7 @@ class KhmerDubEngine:
                         pct = int(downloaded * 100 / total)
                         if pct >= last_pct + 5 or pct == 100:
                             last_pct = pct
+                            self._progress(pct, f"Downloading Whisper {key} ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
                             self._status(f"Downloading Whisper {key}: {pct}% ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
             if downloaded < 20_000_000:
                 raise RuntimeError(f"Downloaded Whisper model is too small ({downloaded} bytes).")
@@ -649,7 +656,11 @@ class KhmerDubEngine:
             self._log(f"Whisper {key} model ready: {os.path.getsize(out_path) / 1048576:.1f} MB")
             return out_path
         except Exception:
-            self._cleanup_paths(part_path)
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
             raise
 
     def transcribe_video_offline(self, video_path, model_option="tiny", language="auto", model_dir=None, temp_dir=None):
@@ -677,6 +688,7 @@ class KhmerDubEngine:
         out_srt = out_prefix + ".srt"
 
         try:
+            self._progress(10, "Extracting audio (FFmpeg)")
             self._status("Extracting 16 kHz audio (FFmpeg)...")
             self._log(f"Extracting 16 kHz mono WAV for offline Whisper using {ffmpeg_bin}...")
             cmd_ff = [
@@ -691,6 +703,7 @@ class KhmerDubEngine:
 
             lang = (language or "auto").strip() or "auto"
             threads = str(max(1, min(4, os.cpu_count() or 2)))
+            self._progress(30, f"Transcribing offline ({_whisper_model_key(model_option)})")
             self._status(f"Transcribing offline ({_whisper_model_key(model_option)}, lang={lang})...")
             self._log(f"Running whisper.cpp: {whisper_bin} -l {lang} -t {threads}")
             cmd_w = [
@@ -717,10 +730,16 @@ class KhmerDubEngine:
                 raise RuntimeError("Offline Whisper finished but detected no speech in the video.")
 
             line_count = len([ln for ln in parsed.splitlines() if ln.strip()])
+            self._progress(100, f"Transcribed {line_count} lines")
             self._log(f"Offline Whisper complete: {line_count} timed lines.")
             return parsed
         finally:
-            self._cleanup_paths(wav_path, out_srt)
+            for fp in (wav_path, out_srt):
+                if os.path.exists(fp):
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
 
     # ---------- Step 1B: Transcribe via Google Gemini ----------
     def transcribe_video(self, video_path, api_key, model_name=DEFAULT_GEMINI_MODEL, temp_dir=None):
@@ -739,6 +758,7 @@ class KhmerDubEngine:
         ffmpeg_bin = find_ffmpeg()
         if ffmpeg_bin:
             extracted_m4a = os.path.join(work_dir, f"transcribe_{uuid.uuid4().hex[:8]}.m4a")
+            self._progress(10, "Extracting audio (FFmpeg)")
             self._status("Extracting audio (FFmpeg)...")
             self._log(f"Extracting compact mono AAC audio using {ffmpeg_bin}...")
             cmd = [
@@ -787,6 +807,7 @@ class KhmerDubEngine:
             )
 
             if file_size_mb <= 14.0:
+                self._progress(40, f"Transcribing with Gemini ({file_size_mb:.1f} MB)")
                 self._status(f"Transcribing with Gemini ({file_size_mb:.1f} MB)...")
                 self._log(f"Sending inline base64 media ({file_size_mb:.1f} MB) to {model_name}...")
                 with open(media_path, "rb") as f:
@@ -799,9 +820,11 @@ class KhmerDubEngine:
                     ],
                 }]
             else:
+                self._progress(25, f"Uploading media ({file_size_mb:.1f} MB)")
                 self._status(f"Uploading media ({file_size_mb:.1f} MB) to Gemini...")
                 self._log(f"Uploading large media ({file_size_mb:.1f} MB) via Gemini File API...")
                 file_uri = self._upload_gemini_file(api_key, media_path, mime_type)
+                self._progress(55, "Transcribing with Gemini")
                 self._status("Transcribing with Gemini...")
                 contents = [{
                     "role": "user",
@@ -820,10 +843,15 @@ class KhmerDubEngine:
             output = "\n".join(cleaned_lines).strip() or result.strip()
             if not output:
                 raise RuntimeError("Gemini returned an empty transcription.")
+            self._progress(100, f"Transcribed {len(cleaned_lines)} lines")
             self._log(f"Transcription complete ({self._last_good_model or model_name}): {len(cleaned_lines)} timed lines.")
             return output
         finally:
-            self._cleanup_paths(extracted_mp3)
+            if extracted_mp3 and os.path.exists(extracted_mp3):
+                try:
+                    os.remove(extracted_mp3)
+                except OSError:
+                    pass
 
     # ---------- Step 2: Translate (Gemini All Models OR Free Google Translate + MyMemory) ----------
     def _mymemory_translate(self, text, source_lang="auto", target_lang="km"):
@@ -929,7 +957,9 @@ class KhmerDubEngine:
                 self._check_cancel()
                 chunk = parsed_items[start_i:start_i + chunk_size]
                 end_i = start_i + len(chunk)
-                self._status(f"Google Translate: {start_i + 1}-{end_i}/{total}...")
+                pct = int((start_i / max(1, total)) * 100)
+                self._progress(pct, f"Translating (Free) {start_i + 1}-{end_i}/{total}")
+                self._status(f"Google Translate: {pct}% ({start_i + 1}-{end_i}/{total})...")
                 joined = "\n".join(item[3] for item in chunk)
                 translated_all = self._google_translate_free_line(joined, source_lang="auto", target_lang="km")
                 parts = [x.strip() for x in translated_all.splitlines()]
@@ -943,8 +973,10 @@ class KhmerDubEngine:
                         km = normalize_khmer_terms(self._google_translate_free_line(body, source_lang="auto", target_lang="km"))
                         out_lines.append(f"[{s_str} - {e_str}] {tag + ' ' if tag else ''}{km}")
                         time.sleep(0.4)
+                self._progress(int((end_i / max(1, total)) * 100), f"Translating (Free) {end_i}/{total}")
                 if end_i < total:
                     time.sleep(0.6)
+            self._progress(100, f"Translated {total} lines")
             return "\n".join(out_lines)
 
         if not (api_key or "").strip():
@@ -959,7 +991,9 @@ class KhmerDubEngine:
             self._check_cancel()
             batch = lines[start_i:start_i + batch_size]
             end_i = min(total, start_i + len(batch))
-            self._status(f"Translating via {resolved_model} ({start_i + 1}-{end_i}/{total})...")
+            pct = int((start_i / max(1, total)) * 100)
+            self._progress(pct, f"Translating ({resolved_model}) {start_i + 1}-{end_i}/{total}")
+            self._status(f"Translating via {resolved_model}: {pct}% ({start_i + 1}-{end_i}/{total})...")
             self._log(f"Gemini translating batch {start_i + 1}-{end_i}/{total} ({resolved_model}, {style_name})...")
             sys_inst = (
                 "You are an expert Cambodian movie/drama dubbing scriptwriter translating into natural spoken Khmer. "
@@ -1000,6 +1034,7 @@ class KhmerDubEngine:
                 else:
                     self._log(f"Gemini batch {start_i + 1}-{end_i} returned unexpected format: {resp[:200]}")
 
+        self._progress(100, f"Translated {len(all_out)} lines")
         out_str = "\n".join(all_out).strip()
         if not out_str:
             raise RuntimeError("Translation returned empty output. Check API key, quota, or switch to Google Translate (Free).")
@@ -1017,6 +1052,26 @@ class KhmerDubEngine:
         if tag in ("[F]", "[YF]", "[OF]", "[BOPHA]"):
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
+
+    def _compute_smart_rate(self, clean_text, slot_dur, smart_rate_mode=SMART_RATE_MODES[0]):
+        mode = (smart_rate_mode or "").strip()
+        if "Normal" in mode:
+            return "+0%"
+        if "Fast" in mode:
+            return "+15%"
+        # Smart Rate: auto-fit Edge-TTS speed to the subtitle [start - end] slot
+        chars = len(re.sub(r"\s+", "", clean_text or ""))
+        if chars == 0 or slot_dur <= 0.25:
+            return "+0%"
+        est_dur = max(0.5, chars / 12.0)
+        ratio = est_dur / float(slot_dur)
+        if ratio > 1.05:
+            pct = min(60, max(5, int(round((ratio - 1.0) * 100))))
+            return f"+{pct}%"
+        if ratio < 0.65 and chars >= 12:
+            pct = min(10, max(5, int(round((1.0 - ratio) * 30))))
+            return f"-{pct}%"
+        return "+0%"
 
     async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
         clean_text = sanitize_tts_text(text)
@@ -1052,7 +1107,11 @@ class KhmerDubEngine:
                 raise
             except Exception as e:
                 last_err = e
-                self._cleanup_paths(out_mp3)
+                try:
+                    if os.path.exists(out_mp3):
+                        os.remove(out_mp3)
+                except OSError:
+                    pass
                 if plan_idx < len(attempts_plan) - 1:
                     await asyncio.sleep(0.5 * (plan_idx + 1))
 
@@ -1081,15 +1140,8 @@ class KhmerDubEngine:
                 continue
             blocks.append(f"{idx}\n{format_srt_time(s_sec)} --> {format_srt_time(e_sec)}\n{clean}")
         content = "\n\n".join(blocks) + ("\n" if blocks else "")
-        out_dir = os.path.dirname(os.path.abspath(out_srt_path))
-        os.makedirs(out_dir, exist_ok=True)
-        tmp_srt = os.path.join(out_dir, f".srt_{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            with open(tmp_srt, "w", encoding="utf-8-sig") as f:
-                f.write(content)
-            self._atomic_promote(tmp_srt, out_srt_path)
-        finally:
-            self._cleanup_paths(tmp_srt)
+        with open(out_srt_path, "w", encoding="utf-8-sig") as f:
+            f.write(content)
         return out_srt_path
 
     def render_dub(
@@ -1101,6 +1153,7 @@ class KhmerDubEngine:
         orig_volume=0.0,
         ai_volume=1.2,
         burn_subtitles=False,
+        smart_rate_mode=SMART_RATE_MODES[0],
     ):
         self._check_cancel()
         if edge_tts is None:
@@ -1119,6 +1172,7 @@ class KhmerDubEngine:
         self.save_srt(khmer_text, srt_path)
         self._log(f"Saved Khmer subtitles: {srt_path}")
 
+        # Synthesize all Edge-TTS clips with 4-step fallback + retry pass
         clips_map = {}
         failed_items = []
         last_tts_err = None
@@ -1133,24 +1187,32 @@ class KhmerDubEngine:
                 if not clean_txt:
                     continue
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
-                self._status(f"Generating Khmer TTS ({idx}/{total})...")
+                next_s = entries[idx][0] if idx < total else 0.0
+                slot_dur = max(0.2, (next_s - s_sec - 0.05) if next_s > s_sec + 0.25 else (e_sec - s_sec))
+                tts_rate = self._compute_smart_rate(clean_txt, slot_dur, smart_rate_mode)
+                tts_pct = int(((idx - 1) / max(1, total)) * 65)
+                rate_tag = f" {tts_rate}" if tts_rate != "+0%" else ""
+                self._progress(tts_pct, f"Khmer TTS ({idx}/{total}){rate_tag}")
+                self._status(f"Generating Khmer TTS: {tts_pct}% ({idx}/{total}){rate_tag}...")
                 try:
-                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate))
                     if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                         clips_map[idx] = (mp3_p, s_sec, e_sec)
                 except Exception as err:
                     last_tts_err = err
-                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p))
+                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate))
                     self._log(f"TTS line #{idx} warning: {err}")
 
+            # Sequential retry pass for any failed clips
             if failed_items:
+                self._progress(66, f"Retrying {len(failed_items)} TTS line(s)")
                 self._log(f"Retrying {len(failed_items)} failed TTS line(s)...")
                 time.sleep(1.0)
-                for idx, s_sec, e_sec, voice, clean_txt, mp3_p in failed_items:
+                for idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate in failed_items:
                     self._check_cancel()
                     self._status(f"Retrying TTS line #{idx}...")
                     try:
-                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
                             self._log(f"TTS line #{idx} retry succeeded!")
@@ -1176,17 +1238,22 @@ class KhmerDubEngine:
             return {"srt": srt_path, "clips_dir": saved_audio_dir, "video": None}
 
         try:
+            # Build single 24kHz mono WAV voice track aligned to timestamps
+            self._progress(72, "Mixing Khmer voice track")
             self._status("Mixing Khmer voice track...")
             vid_dur = self._get_media_duration(video_path) if has_video else 0.0
             max_end = max(e for _, _, e in clips)
-            total_dur = max(vid_dur, max_end + 1.0, 1.0)
+            total_dur = max(vid_dur, max_end + 2.5, 1.0)
 
             sr = 24000
             total_samples = int(round(total_dur * sr))
             voice_wav = os.path.join(work_dir, "voice_track.wav")
             buf = bytearray(total_samples * 2)
 
-            for clip_p, s_sec, _ in clips:
+            n_clips = max(1, len(clips))
+            for c_idx, (clip_p, s_sec, _) in enumerate(clips, start=1):
+                if c_idx == 1 or c_idx % max(1, n_clips // 8) == 0 or c_idx == n_clips:
+                    self._progress(72 + (c_idx / n_clips) * 10, f"Mixing audio ({c_idx}/{n_clips})")
                 self._check_cancel()
                 proc = subprocess.run(
                     [
@@ -1195,13 +1262,34 @@ class KhmerDubEngine:
                         "-f", "s16le", "-acodec", "pcm_s16le",
                         "-ar", str(sr), "-ac", "1", "pipe:1",
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
-                )
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 pcm = proc.stdout
                 if not pcm:
                     continue
+                next_s = clips[c_idx][1] if c_idx < len(clips) else 0.0
+                gap_dur = (next_s - s_sec - 0.02) if next_s > s_sec + 0.15 else 0.0
+                clip_dur = (len(pcm) // 2) / float(sr)
+                if "Smart" in (smart_rate_mode or "") and gap_dur > 0.15 and clip_dur > gap_dur * 1.04:
+                    # Speed up cleanly so the FULL sentence finishes without ever cutting off the ending
+                    speed = min(1.85, clip_dur / gap_dur)
+                    af_chain = f"volume={ai_volume:.2f},atempo={speed:.3f}"
+                    proc2 = subprocess.run(
+                        [
+                            ffmpeg_bin, "-v", "error", "-i", clip_p,
+                            "-af", af_chain,
+                            "-f", "s16le", "-acodec", "pcm_s16le",
+                            "-ar", str(sr), "-ac", "1", "pipe:1",
+                        ],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                    )
+                    if proc2.stdout:
+                        pcm = proc2.stdout
                 start_byte = int(round(s_sec * sr)) * 2
-                usable = min((len(pcm) // 2) * 2, len(buf) - start_byte)
+                usable = (len(pcm) // 2) * 2
+                # Dynamically extend buffer so the ending of the clip (even the last line) is never chopped
+                needed = start_byte + usable
+                if needed > len(buf):
+                    buf.extend(b"\x00" * (needed - len(buf)))
                 if usable <= 0:
                     continue
                 a_new = array.array("h")
@@ -1223,10 +1311,9 @@ class KhmerDubEngine:
 
             out_m4a = os.path.join(out_dir, f"{base}_khmer.m4a")
             out_mp4 = os.path.join(out_dir, f"{base}_khmer.mp4")
-            tmp_m4a = os.path.join(work_dir, f"stage_{base}_khmer.m4a")
-            tmp_mp4 = os.path.join(work_dir, f"stage_{base}_khmer.mp4")
 
             if orig_volume > 0.01 and has_video:
+                self._progress(84, "Encoding mixed audio (.m4a)")
                 self._status("Encoding mixed audio (.m4a)...")
                 fc = (
                     f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_volume:.2f}[a0];"
@@ -1238,31 +1325,29 @@ class KhmerDubEngine:
                         ffmpeg_bin, "-y", "-i", video_path, "-i", voice_wav,
                         "-filter_complex", fc, "-map", "[aout]",
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
-                        tmp_m4a,
+                        out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
-                )
-                if res_a.returncode != 0 or not os.path.exists(tmp_m4a) or os.path.getsize(tmp_m4a) == 0:
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
+                if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
             else:
+                self._progress(84, "Encoding Khmer audio (.m4a)")
                 self._status("Encoding Khmer audio (.m4a)...")
                 res_a = subprocess.run(
                     [
                         ffmpeg_bin, "-y", "-i", voice_wav,
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
-                        tmp_m4a,
+                        out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
-                )
-                if res_a.returncode != 0 or not os.path.exists(tmp_m4a) or os.path.getsize(tmp_m4a) == 0:
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
+                if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
-
-            self._atomic_promote(tmp_m4a, out_m4a)
 
             if not has_video:
                 self._log(f"No video selected; saved audio (.m4a): {out_m4a}")
                 return {"srt": srt_path, "audio": out_m4a, "video": None}
 
+            self._progress(92, "Merging audio into video")
             self._status("Merging dubbed audio into video...")
             if burn_subtitles:
                 esc_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -1273,7 +1358,7 @@ class KhmerDubEngine:
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "copy", "-shortest", "-movflags", "+faststart",
-                    tmp_mp4,
+                    out_mp4,
                 ]
             else:
                 cmd_v = [
@@ -1281,11 +1366,10 @@ class KhmerDubEngine:
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "copy", "-c:a", "copy",
                     "-shortest", "-movflags", "+faststart",
-                    tmp_mp4,
+                    out_mp4,
                 ]
             res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
             if res.returncode != 0:
-                self._cleanup_paths(tmp_mp4)
                 if burn_subtitles:
                     self._log("Subtitle burn failed; retrying fast stream-copy merge...")
                     res = subprocess.run(
@@ -1294,15 +1378,13 @@ class KhmerDubEngine:
                             "-map", "0:v:0", "-map", "1:a:0",
                             "-c:v", "copy", "-c:a", "copy",
                             "-shortest", "-movflags", "+faststart",
-                            tmp_mp4,
+                            out_mp4,
                         ],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
-                    )
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
                 if res.returncode != 0:
-                    self._cleanup_paths(tmp_mp4)
                     raise RuntimeError(f"FFmpeg merge failed: {res.stderr.decode('utf-8', errors='replace')[-250:]}")
 
-            self._atomic_promote(tmp_mp4, out_mp4)
+            self._progress(100, "Render complete")
             self._log(f"Rendered video saved: {out_mp4}")
             return {"srt": srt_path, "audio": out_m4a, "video": out_mp4}
         finally:
@@ -1319,10 +1401,8 @@ class KhmerDubEngine:
         if not ffmpeg_bin:
             raise RuntimeError("FFmpeg binary (libffmpeg.so) is required to merge videos.")
 
-        out_dir = os.path.dirname(os.path.abspath(out_mp4_path))
-        os.makedirs(out_dir, exist_ok=True)
-        list_txt = os.path.join(out_dir, f".concat_{uuid.uuid4().hex[:8]}.txt")
-        tmp_out = os.path.join(out_dir, f".merge_{uuid.uuid4().hex[:8]}.mp4")
+        os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
+        list_txt = os.path.join(os.path.dirname(os.path.abspath(out_mp4_path)), f".concat_{uuid.uuid4().hex[:8]}.txt")
         try:
             lines = []
             for vp in valid:
@@ -1331,20 +1411,21 @@ class KhmerDubEngine:
             with open(list_txt, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
 
+            self._progress(25, f"Merging {len(valid)} videos (fast copy)")
             self._status(f"Merging {len(valid)} videos (fast copy)...")
             self._log(f"Merging {len(valid)} rendered videos -> {out_mp4_path}")
             cmd_copy = [
                 ffmpeg_bin, "-y", "-f", "concat", "-safe", "0",
                 "-i", list_txt, "-c", "copy", "-movflags", "+faststart",
-                tmp_out,
+                out_mp4_path,
             ]
             res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
-            if res.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
-                self._atomic_promote(tmp_out, out_mp4_path)
+            if res.returncode == 0 and os.path.isfile(out_mp4_path) and os.path.getsize(out_mp4_path) > 0:
+                self._progress(100, "Merge complete")
                 self._log(f"Merged video saved (fast copy): {out_mp4_path}")
                 return out_mp4_path
-            self._cleanup_paths(tmp_out)
 
+            self._progress(60, f"Merging {len(valid)} videos (re-encoding)")
             self._status(f"Merging {len(valid)} videos (re-encoding)...")
             self._log("Stream-copy merge failed; retrying with libx264/aac re-encode...")
             cmd_enc = [
@@ -1353,15 +1434,18 @@ class KhmerDubEngine:
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                 "-movflags", "+faststart",
-                tmp_out,
+                out_mp4_path,
             ]
             res2 = subprocess.run(cmd_enc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
-            if res2.returncode != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
-                self._cleanup_paths(tmp_out)
+            if res2.returncode != 0 or not os.path.isfile(out_mp4_path) or os.path.getsize(out_mp4_path) == 0:
                 err_tail = res2.stderr.decode("utf-8", errors="replace").strip()[-260:]
                 raise RuntimeError(f"FFmpeg merge all failed: {err_tail}")
-            self._atomic_promote(tmp_out, out_mp4_path)
+            self._progress(100, "Merge complete")
             self._log(f"Merged video saved (re-encoded): {out_mp4_path}")
             return out_mp4_path
         finally:
-            self._cleanup_paths(list_txt, tmp_out)
+            if os.path.exists(list_txt):
+                try:
+                    os.remove(list_txt)
+                except OSError:
+                    pass

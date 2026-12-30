@@ -31,6 +31,7 @@ from kivy.uix.checkbox import CheckBox
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
+from kivy.uix.progressbar import ProgressBar
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
@@ -40,6 +41,7 @@ from dub_engine import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODELS,
     KhmerDubEngine,
+    SMART_RATE_MODES,
     TRANSCRIBE_ENGINES,
     TRANSLATION_ENGINES,
     TRANSLATION_STYLES,
@@ -430,9 +432,13 @@ class KhmerDubApp(App):
     def build(self):
         _request_android_permissions()
         self.keep_alive = AndroidKeepAlive()
+        self._prog_start = 0.0
+        self._prog_end = 100.0
+        self._prog_prefix = ""
         self.engine = KhmerDubEngine(
             log_cb=lambda _msg: None,
             status_cb=self._set_status_threadsafe,
+            progress_cb=self._on_engine_progress,
         )
         self.is_busy = False
         self.video_path = ""
@@ -627,6 +633,19 @@ class KhmerDubApp(App):
         )
         body.add_widget(self.voice_spinner)
 
+        init_sr = saved.get("smart_rate", SMART_RATE_MODES[0])
+        if init_sr not in SMART_RATE_MODES:
+            init_sr = SMART_RATE_MODES[0]
+        self.smart_rate_spinner = Spinner(
+            text=init_sr,
+            values=SMART_RATE_MODES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.smart_rate_spinner)
+
         burn_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
         self.burn_sub_cb = CheckBox(active=False, size_hint_x=None, width=dp(36))
         burn_row.add_widget(self.burn_sub_cb)
@@ -686,16 +705,34 @@ class KhmerDubApp(App):
         batch_row.add_widget(merge_wrap)
         body.add_widget(batch_row)
 
-        # 5. Status only (no script editors or log viewer)
+        # 5. Step-by-step progress bar + percentage + status
+        prog_wrap = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(52), spacing=dp(2))
+        prog_row = BoxLayout(size_hint_y=None, height=dp(20), spacing=dp(6))
+        self.progress_bar = ProgressBar(max=100, value=0)
+        self.progress_pct_label = Label(
+            text="0%",
+            size_hint_x=None,
+            width=dp(44),
+            font_size="12sp",
+            bold=True,
+            color=get_color_from_hex("#86efac"),
+            halign="right",
+            valign="middle",
+        )
+        prog_row.add_widget(self.progress_bar)
+        prog_row.add_widget(self.progress_pct_label)
+        prog_wrap.add_widget(prog_row)
+
         self.status_label = Label(
             text="Ready.",
             size_hint_y=None,
-            height=dp(30),
+            height=dp(26),
             font_size="12sp",
             color=get_color_from_hex("#38bdf8"),
             halign="left",
         )
-        root.add_widget(self.status_label)
+        prog_wrap.add_widget(self.status_label)
+        root.add_widget(prog_wrap)
 
         return root
 
@@ -743,6 +780,7 @@ class KhmerDubApp(App):
             "engine": self.engine_spinner.text,
             "style": self.style_spinner.text,
             "voice_mode": self.voice_spinner.text,
+            "smart_rate": self.smart_rate_spinner.text,
             "transcribe_engine": self.transcribe_engine_spinner.text,
             "whisper_model": self.whisper_model_spinner.text,
             "whisper_lang": self.whisper_lang_spinner.text,
@@ -824,6 +862,29 @@ class KhmerDubApp(App):
     def _set_status_threadsafe(self, msg):
         Clock.schedule_once(lambda *_: setattr(self.status_label, "text", str(msg)))
 
+    def _set_progress_range(self, start_pct, end_pct, prefix=""):
+        self._prog_start = float(start_pct)
+        self._prog_end = float(end_pct)
+        self._prog_prefix = str(prefix or "")
+
+    def _set_progress_threadsafe(self, pct, status_text=None):
+        val = max(0.0, min(100.0, float(pct)))
+        def _apply(*_):
+            self.progress_bar.value = val
+            self.progress_pct_label.text = f"{int(round(val))}%"
+            if status_text is not None:
+                self.status_label.text = str(status_text)
+        Clock.schedule_once(_apply)
+
+    def _on_engine_progress(self, local_pct, label=""):
+        span = max(0.0, self._prog_end - self._prog_start)
+        overall = self._prog_start + (max(0.0, min(100.0, float(local_pct))) / 100.0) * span
+        if label:
+            msg = f"{self._prog_prefix}{label} ({int(round(overall))}%)"
+        else:
+            msg = None
+        self._set_progress_threadsafe(overall, msg)
+
     def _show_popup(self, title, message, video_uri=None):
         def _open(*_):
             box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
@@ -868,12 +929,14 @@ class KhmerDubApp(App):
         model_dir = os.path.join(self.user_data_dir, "whisper_models")
         self._save_config()
         self.engine.reset_cancel()
+        self._set_progress_range(0, 100, "")
+        self._set_progress_threadsafe(0, "Starting Whisper model download...")
         self._set_busy(True)
 
         def _worker():
             try:
                 path = self.engine.download_whisper_model(w_model, model_dir=model_dir)
-                self._set_status_threadsafe("Whisper model downloaded!")
+                self._set_progress_threadsafe(100, "Whisper model downloaded! (100%)")
                 self._show_popup("Model Ready", f"Saved offline model:\n{path}")
             except InterruptedError:
                 self._set_status_threadsafe("Cancelled.")
@@ -905,14 +968,16 @@ class KhmerDubApp(App):
         key = self.api_key_input.text.strip()
         model = self.gemini_model
         voice_mode = self.voice_spinner.text
+        smart_rate_mode = self.smart_rate_spinner.text
         burn = bool(self.burn_sub_cb.active)
         merge_all = bool(self.merge_all_cb.active)
         out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
 
         self._save_config()
         self.engine.reset_cancel()
+        self._set_progress_range(0, 100, "")
+        self._set_progress_threadsafe(0, f"Auto Batch started ({len(videos)} video(s))...")
         self._set_busy(True)
-        self._set_status_threadsafe(f"Auto Batch started ({len(videos)} video(s))...")
 
         def _worker():
             rendered_mp4s = []
@@ -921,11 +986,20 @@ class KhmerDubApp(App):
             exported_video_uris = []
             try:
                 total = len(videos)
+                will_merge = merge_all and total >= 2
+                batch_span = 92.0 if will_merge else 100.0
+                per_vid = batch_span / max(1, total)
+
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
+                    v_base = (idx - 1) * per_vid
+                    prefix = f"[{idx}/{total}] "
 
-                    # 1. Transcribe
-                    self._set_status_threadsafe(f"[{idx}/{total}] Transcribing {vname}...")
+                    # 1. Transcribe (0% - 30% of this video)
+                    t_start = v_base
+                    t_end = v_base + per_vid * 0.30
+                    self._set_progress_range(t_start, t_end, prefix)
+                    self._set_progress_threadsafe(t_start, f"{prefix}Transcribing {vname}... ({int(round(t_start))}%)")
                     if "Offline" in tr_eng:
                         orig = self.engine.transcribe_video_offline(
                             vid,
@@ -937,8 +1011,11 @@ class KhmerDubApp(App):
                     else:
                         orig = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
 
-                    # 2. Translate
-                    self._set_status_threadsafe(f"[{idx}/{total}] Translating {vname}...")
+                    # 2. Translate (30% - 55% of this video)
+                    tr_start = t_end
+                    tr_end = v_base + per_vid * 0.55
+                    self._set_progress_range(tr_start, tr_end, prefix)
+                    self._set_progress_threadsafe(tr_start, f"{prefix}Translating {vname}... ({int(round(tr_start))}%)")
                     km = self.engine.translate_with_google(
                         orig,
                         engine_name=trans_eng,
@@ -947,17 +1024,27 @@ class KhmerDubApp(App):
                         style_name=style,
                     )
 
-                    # 3. Render
-                    self._set_status_threadsafe(f"[{idx}/{total}] Rendering {vname}...")
+                    # 3. Render (55% - 95% of this video)
+                    r_start = tr_end
+                    r_end = v_base + per_vid * 0.95
+                    self._set_progress_range(r_start, r_end, prefix)
+                    self._set_progress_threadsafe(r_start, f"{prefix}Rendering {vname}... ({int(round(r_start))}%)")
                     res = self.engine.render_dub(
                         video_path=vid,
                         khmer_text=km,
                         out_dir=out_dir,
                         voice_mode=voice_mode,
                         burn_subtitles=burn,
+                        smart_rate_mode=smart_rate_mode,
                     )
                     if res.get("video"):
                         rendered_mp4s.append(res["video"])
+
+                    # 4. Export to Gallery / Downloads (95% - 100% of this video)
+                    e_start = r_end
+                    e_end = v_base + per_vid
+                    self._set_progress_range(e_start, e_end, prefix)
+                    self._set_progress_threadsafe(e_start, f"{prefix}Exporting {vname}... ({int(round(e_start))}%)")
                     saved, warns, uris = _export_to_public_downloads(
                         [res.get("video"), res.get("audio"), res.get("srt")],
                     )
@@ -967,10 +1054,12 @@ class KhmerDubApp(App):
 
                 merged_path = None
                 if merge_all and len(rendered_mp4s) >= 2:
-                    self._set_status_threadsafe(f"Merging all {len(rendered_mp4s)} videos...")
+                    self._set_progress_range(92, 98, "")
+                    self._set_progress_threadsafe(92, f"Merging all {len(rendered_mp4s)} videos... (92%)")
                     first_stem = os.path.splitext(os.path.basename(videos[0]))[0]
                     merged_target = os.path.join(out_dir, f"{first_stem}_merged_{len(rendered_mp4s)}vids_khmer.mp4")
                     merged_path = self.engine.merge_videos(rendered_mp4s, merged_target)
+                    self._set_progress_threadsafe(98, "Exporting merged video... (98%)")
                     saved, warns, uris = _export_to_public_downloads([merged_path])
                     exported_all.extend(saved)
                     export_warnings.extend(warns)
@@ -987,7 +1076,7 @@ class KhmerDubApp(App):
                     summary_lines.append("\nNotes:\n" + "\n".join(export_warnings[-3:]))
 
                 last_video_uri = exported_video_uris[-1] if exported_video_uris else None
-                self._set_status_threadsafe(f"Auto Batch done! ({len(rendered_mp4s)}/{total})")
+                self._set_progress_threadsafe(100, f"Auto Batch done! ({len(rendered_mp4s)}/{total}) — 100%")
                 self._show_popup("Auto Batch Done", "\n".join(summary_lines), video_uri=last_video_uri)
             except InterruptedError:
                 self._set_status_threadsafe("Auto Batch cancelled.")
