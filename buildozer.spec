@@ -24,6 +24,9 @@ android.skip_update = True
 android.accept_sdk_license = True
 android.allow_backup = True
 
+# Override p4a's outdated aiohttp 3.8.3 C-extension recipe with pure-Python aiohttp 3.14.5
+p4a.local_recipes = ./p4a_recipes
+
 # Bundle prebuilt FFmpeg as a native .so so Android 10+ allows executing it (no Termux needed)
 android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
 android.extract_native_libs = True
