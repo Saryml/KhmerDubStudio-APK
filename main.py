@@ -94,20 +94,79 @@ if CHINA_FONT_PATH:
 Window.clearcolor = get_color_from_hex("#090d16")
 
 
-def _request_android_permissions():
-    if platform == "android":
-        try:
-            from android.permissions import Permission, request_permissions
-            request_permissions([
-                Permission.INTERNET,
-                Permission.READ_EXTERNAL_STORAGE,
-                Permission.WRITE_EXTERNAL_STORAGE,
-                Permission.WAKE_LOCK,
+def _get_required_media_permissions():
+    """Return ONLY the runtime storage/media permissions valid for the current Android version."""
+    if platform != "android":
+        return []
+    try:
+        from jnius import autoclass
+        from android.permissions import Permission
+        sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
+        if sdk >= 34:
+            # Android 14 / 15+: never mix READ/WRITE_EXTERNAL_STORAGE or normal perms here
+            return [
                 "android.permission.READ_MEDIA_VIDEO",
                 "android.permission.READ_MEDIA_AUDIO",
-            ])
-        except Exception:
-            pass
+                "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+            ]
+        if sdk >= 33:
+            # Android 13
+            return [
+                "android.permission.READ_MEDIA_VIDEO",
+                "android.permission.READ_MEDIA_AUDIO",
+            ]
+        if sdk >= 30:
+            # Android 11 / 12 (WRITE_EXTERNAL_STORAGE is ignored by Scoped Storage)
+            return [Permission.READ_EXTERNAL_STORAGE]
+        # Android 10 and below
+        return [
+            Permission.READ_EXTERNAL_STORAGE,
+            Permission.WRITE_EXTERNAL_STORAGE,
+        ]
+    except Exception:
+        return []
+
+
+def _has_media_permission():
+    if platform != "android":
+        return True
+    try:
+        from android.permissions import check_permission
+        from jnius import autoclass
+        sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
+        if sdk >= 34:
+            return bool(
+                check_permission("android.permission.READ_MEDIA_VIDEO")
+                or check_permission("android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
+            )
+        if sdk >= 33:
+            return bool(check_permission("android.permission.READ_MEDIA_VIDEO"))
+        return bool(check_permission("android.permission.READ_EXTERNAL_STORAGE"))
+    except Exception:
+        return True
+
+
+def _request_android_permissions(callback=None):
+    if platform != "android":
+        if callback:
+            callback(True)
+        return
+    try:
+        from android.permissions import request_permissions
+        perms = _get_required_media_permissions()
+        if not perms:
+            if callback:
+                callback(True)
+            return
+
+        def _on_result(_permissions, _grants):
+            if callback:
+                Clock.schedule_once(lambda *_: callback(_has_media_permission()), 0)
+
+        request_permissions(perms, _on_result)
+    except Exception:
+        if callback:
+            callback(False)
 
 
 class AndroidKeepAlive:
@@ -431,7 +490,7 @@ class KhmerDubApp(App):
     title = "KhmerDub Studio Mobile"
 
     def build(self):
-        _request_android_permissions()
+        Clock.schedule_once(lambda *_: _request_android_permissions(), 0.5)
         self.keep_alive = AndroidKeepAlive()
         self._prog_start = 0.0
         self._prog_end = 100.0
@@ -814,6 +873,17 @@ class KhmerDubApp(App):
         self._set_status_threadsafe("Cleared video queue.")
 
     def _open_file_picker(self, *_):
+        if platform == "android" and not _has_media_permission():
+            self._set_status_threadsafe("Requesting video permission...")
+            def _after_perm(granted):
+                if not granted:
+                    self._set_status_threadsafe("Please allow video permission in Android Settings.")
+                self._show_file_picker_popup()
+            _request_android_permissions(callback=_after_perm)
+            return
+        self._show_file_picker_popup()
+
+    def _show_file_picker_popup(self):
         start_dir = "/sdcard/Download" if platform == "android" and os.path.isdir("/sdcard/Download") else os.path.expanduser("~")
         box = BoxLayout(orientation="vertical", spacing=dp(6))
         chooser = FileChooserListView(
