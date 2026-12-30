@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -1108,7 +1109,42 @@ class KhmerDubEngine:
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
 
-    async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
+    def _synth_google_tts(self, text, out_mp3):
+        """Backup Khmer voice (single voice) over plain HTTPS, used when Edge-TTS fails."""
+        chunks, cur = [], ""
+        for word in text.split():
+            while len(word) > 180:  # Khmer often has no spaces
+                cut = 180
+                # never cut just before a vowel sign or after a subscript marker
+                while cut > 1 and ("\u17b4" <= word[cut] <= "\u17d3" or word[cut - 1] == "\u17d2"):
+                    cut -= 1
+                if cur:
+                    chunks.append(cur)
+                    cur = ""
+                chunks.append(word[:cut])
+                word = word[cut:]
+            if cur and len(cur) + len(word) + 1 > 180:
+                chunks.append(cur)
+                cur = word
+            else:
+                cur = f"{cur} {word}".strip()
+        if cur:
+            chunks.append(cur)
+
+        audio = b""
+        for chunk in chunks:
+            self._check_cancel()
+            url = "https://translate.google.com/translate_tts?" + urllib.parse.urlencode(
+                {"ie": "UTF-8", "client": "tw-ob", "tl": "km", "q": chunk})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                audio += resp.read()
+        if len(audio) <= 200:
+            raise RuntimeError("Empty audio from Google TTS")
+        with open(out_mp3, "wb") as f:
+            f.write(audio)
+
+    async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz", timeout=45.0):
         clean_text = sanitize_tts_text(text)
         if not clean_text:
             raise ValueError("Empty TTS text")
@@ -1126,13 +1162,29 @@ class KhmerDubEngine:
             (khmer_only, fallback_voice, "+0%", "+0Hz"),
         ]
         last_err = None
+        if getattr(self, "_edge_down", False):
+            attempts_plan = []
         for plan_idx, (act_txt, act_voice, act_rate, act_pitch) in enumerate(attempts_plan):
             self._check_cancel()
             if not re.search(r"[\u1780-\u17FFA-Za-z0-9]", act_txt or ""):
                 continue
+            # A timeout is a network problem, not a voice problem: keep the chosen voice
+            if isinstance(last_err, (asyncio.TimeoutError, OSError)):
+                act_voice = voice
             try:
-                comm = edge_tts.Communicate(act_txt, act_voice, rate=act_rate, pitch=act_pitch)
-                await asyncio.wait_for(comm.save(out_mp3), timeout=15.0)
+                kwargs = {"rate": act_rate, "pitch": act_pitch}
+                if plan_idx > 0:
+                    # Second try over IPv4 only (some mobile networks have broken IPv6)
+                    try:
+                        import aiohttp
+                        comm = edge_tts.Communicate(
+                            act_txt, act_voice,
+                            connector=aiohttp.TCPConnector(family=socket.AF_INET), **kwargs)
+                    except (ImportError, TypeError):
+                        comm = edge_tts.Communicate(act_txt, act_voice, **kwargs)
+                else:
+                    comm = edge_tts.Communicate(act_txt, act_voice, **kwargs)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=timeout)
                 if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
                     return
                 last_err = RuntimeError("Empty audio file produced by Edge-TTS")
@@ -1148,8 +1200,17 @@ class KhmerDubEngine:
                 if plan_idx < len(attempts_plan) - 1:
                     await asyncio.sleep(0.5)
 
-        detail = f"{type(last_err).__name__}: {last_err}" if isinstance(last_err, Exception) else str(last_err)
-        raise RuntimeError(f"Edge-TTS failed: {detail}")
+        detail = f"{type(last_err).__name__}: {last_err}" if last_err else "skipped"
+        if last_err and not getattr(self, "_edge_down", False):
+            self._edge_down = True
+            self._log(f"Edge-TTS failed ({detail}); using Google Khmer voice for the rest of this render.")
+        try:
+            self._synth_google_tts(clean_text, out_mp3)
+        except InterruptedError:
+            raise
+        except Exception as e:
+            self._edge_down = False  # let the next retry try Edge-TTS again
+            raise RuntimeError(f"Edge-TTS failed: {detail}; Google TTS failed: {type(e).__name__}: {e}")
 
     def _get_media_duration(self, path):
         ffprobe = find_ffprobe()
@@ -1225,6 +1286,7 @@ class KhmerDubEngine:
         self._log(f"Saved Khmer subtitles: {srt_path}")
 
         # Synthesize all Edge-TTS clips with 4-step fallback + retry pass
+        self._edge_down = False
         clips_map = {}
         total = len(entries)
         loop = asyncio.new_event_loop()
@@ -1247,6 +1309,8 @@ class KhmerDubEngine:
             # retried in later rounds until all succeed; Stop cancels.
             total_lines = len(pending)
             round_no = 0
+            stalled_rounds = 0
+            last_tts_error = ""
             while pending:
                 round_no += 1
                 failed = []
@@ -1255,7 +1319,7 @@ class KhmerDubEngine:
                     self._check_cancel()
                     self._status(f"Khmer TTS line #{idx}, round {round_no} ({len(clips_map)}/{total_lines} done)...")
                     try:
-                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch))
+                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch, timeout=min(90.0, 30.0 + 15.0 * round_no)))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
                             continue
@@ -1264,8 +1328,17 @@ class KhmerDubEngine:
                         raise
                     except Exception as e:
                         err = e
+                    last_tts_error = str(err)
                     self._log(f"TTS line #{idx} skipped for now: {err}")
                     failed.append(item)
+                    # Nothing has worked yet: stop early instead of waiting on every line
+                    if not clips_map and len(failed) >= 3:
+                        raise RuntimeError(
+                            f"Cannot reach Edge-TTS ({last_tts_error}). "
+                            "Try another network or a VPN, and check the phone's date/time.")
+                stalled_rounds = stalled_rounds + 1 if len(failed) == len(pending) else 0
+                if stalled_rounds >= 4:
+                    raise RuntimeError(f"{len(failed)} TTS line(s) still failing: {last_tts_error}")
                 pending = failed
                 if pending:
                     delay = min(30, 2 * round_no)
