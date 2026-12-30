@@ -1,6 +1,6 @@
 """
 KhmerDub Studio Mobile (Kivy Android APK)
-Streamlined Workflow (No script editors or log viewer):
+Streamlined Workflow (No script editors or log viewer) + Keep Alive (WakeLock):
   1. Select Video(s)
   2. Choose Transcribe / Translate / Voice options
   3. Run Auto Batch (Transcribe -> Translate -> TTS + FFmpeg Render + SRT)
@@ -63,9 +63,70 @@ def _request_android_permissions():
                 Permission.INTERNET,
                 Permission.READ_EXTERNAL_STORAGE,
                 Permission.WRITE_EXTERNAL_STORAGE,
+                Permission.WAKE_LOCK,
                 "android.permission.READ_MEDIA_VIDEO",
                 "android.permission.READ_MEDIA_AUDIO",
             ])
+        except Exception:
+            pass
+
+
+class AndroidKeepAlive:
+    """Keeps CPU awake (PARTIAL_WAKE_LOCK) and screen on while processing on Android."""
+
+    def __init__(self):
+        self._wake_lock = None
+
+    def acquire(self):
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+            from android.runnable import run_on_ui_thread
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            PowerManager = autoclass("android.os.PowerManager")
+            LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
+
+            activity = PythonActivity.mActivity
+
+            # 1. Partial WakeLock (keeps CPU running if user presses power button)
+            if self._wake_lock is None:
+                pm = activity.getSystemService(Context.POWER_SERVICE)
+                self._wake_lock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "KhmerDubStudio::KeepAliveLock",
+                )
+            if not self._wake_lock.isHeld():
+                self._wake_lock.acquire()
+
+            # 2. Keep screen on while busy
+            @run_on_ui_thread
+            def _set_flag():
+                activity.getWindow().addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+            _set_flag()
+        except Exception:
+            pass
+
+    def release(self):
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+            from android.runnable import run_on_ui_thread
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
+            activity = PythonActivity.mActivity
+
+            if self._wake_lock is not None and self._wake_lock.isHeld():
+                self._wake_lock.release()
+
+            @run_on_ui_thread
+            def _clear_flag():
+                activity.getWindow().clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+            _clear_flag()
         except Exception:
             pass
 
@@ -138,6 +199,7 @@ class KhmerDubApp(App):
 
     def build(self):
         _request_android_permissions()
+        self.keep_alive = AndroidKeepAlive()
         self.engine = KhmerDubEngine(
             log_cb=lambda _msg: None,
             status_cb=self._set_status_threadsafe,
@@ -348,6 +410,21 @@ class KhmerDubApp(App):
         ))
         body.add_widget(burn_row)
 
+        keep_alive_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
+        self.keep_alive_cb = CheckBox(
+            active=bool(saved.get("keep_alive", True)),
+            size_hint_x=None,
+            width=dp(36),
+        )
+        keep_alive_row.add_widget(self.keep_alive_cb)
+        keep_alive_row.add_widget(Label(
+            text="Keep Alive (Prevent sleep while processing)",
+            font_size="12sp",
+            color=get_color_from_hex("#86efac"),
+            halign="left",
+        ))
+        body.add_widget(keep_alive_row)
+
         # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         self.btn_auto_batch = Button(
@@ -394,6 +471,9 @@ class KhmerDubApp(App):
 
         return root
 
+    def on_stop(self):
+        self.keep_alive.release()
+
     def _section_label(self, text):
         return Label(
             text=f"[b]{text}[/b]",
@@ -426,6 +506,7 @@ class KhmerDubApp(App):
             "whisper_model": self.whisper_model_spinner.text,
             "whisper_lang": self.whisper_lang_spinner.text,
             "merge_all": bool(self.merge_all_cb.active),
+            "keep_alive": bool(self.keep_alive_cb.active),
         }
         try:
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
@@ -491,6 +572,10 @@ class KhmerDubApp(App):
             self.is_busy = busy
             self.btn_auto_batch.disabled = busy
             self.btn_stop.disabled = not busy
+            if busy and self.keep_alive_cb.active:
+                self.keep_alive.acquire()
+            else:
+                self.keep_alive.release()
         Clock.schedule_once(_apply)
 
     def _set_status_threadsafe(self, msg):
