@@ -5,8 +5,8 @@ package.name = khmerdubstudio
 package.domain = com.khmerdub
 
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas,json,ttf
-version = 1.0.0
+source.include_exts = py,png,jpg,kv,atlas,json,ttf,so
+version = 1.1.1
 
 requirements = python3,kivy,requests,urllib3,certifi,charset-normalizer,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,pyjnius
 
@@ -17,9 +17,14 @@ android.permissions = INTERNET,ACCESS_NETWORK_STATE,READ_EXTERNAL_STORAGE,WRITE_
 android.api = 34
 android.minapi = 24
 android.ndk = 25b
-android.archs = arm64-v8a,armeabi-v7a
+android.archs = arm64-v8a
+android.sdk_path = /usr/local/lib/android/sdk
 android.accept_sdk_license = True
 android.allow_backup = True
+
+# Bundle prebuilt FFmpeg as a native .so so Android 10+ allows executing it (no Termux needed)
+android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
+android.extract_native_libs = True
 
 [buildozer]
 log_level = 2
