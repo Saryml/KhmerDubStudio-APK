@@ -44,6 +44,26 @@ try:
 except ImportError:
     pass
 
+
+TRANSCRIBE_ENGINES = [
+    "Offline Whisper.cpp (No API Key)",
+    "Google Gemini AI (API Key)",
+]
+
+WHISPER_MODEL_OPTIONS = [
+    "tiny (75 MB - Fast)",
+    "base (142 MB - Balanced)",
+]
+
+WHISPER_MODEL_URLS = {
+    "tiny": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+    "base": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+}
+
+WHISPER_LANGS = ["auto", "zh", "en", "ja", "ko", "th", "km"]
+
+SRT_TIME_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})")
+
 MALE_VOICE_ID = "km-KH-PisethNeural"
 FEMALE_VOICE_ID = "km-KH-SreymomNeural"
 
@@ -281,6 +301,56 @@ def find_ffprobe():
     return _find_bundled_binary("ffprobe")
 
 
+def find_whisper():
+    """Find bundled Android libwhisper.so (whisper.cpp CLI) first, then PATH/system fallbacks."""
+    return _find_bundled_binary("whisper")
+
+
+def _whisper_model_key(option_text):
+    low = (option_text or "tiny").strip().lower()
+    return "base" if low.startswith("base") else "tiny"
+
+
+def _parse_srt_or_whisper_stdout(raw_text):
+    """Convert SRT file content or whisper.cpp stdout lines into '[start - end] text' lines."""
+    out = []
+    # Try SRT block format first
+    blocks = re.split(r"\r?\n\s*\r?\n", (raw_text or "").strip())
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        t_idx = next((i for i, ln in enumerate(lines) if SRT_TIME_RE.search(ln)), -1)
+        if t_idx == -1:
+            continue
+        tm = SRT_TIME_RE.search(lines[t_idx])
+        body = " ".join(re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[t_idx + 1:]).strip()
+        if not body:
+            continue
+        try:
+            s = parse_timestamp(tm.group(1))
+            e = max(s + 0.15, parse_timestamp(tm.group(2)))
+            out.append(f"[{s:.2f} - {e:.2f}] {body}")
+        except ValueError:
+            continue
+    if out:
+        return "\n".join(out)
+
+    # Fallback: whisper.cpp stdout format: [00:00:00.000 --> 00:00:02.500]  text
+    for ln in (raw_text or "").splitlines():
+        m = re.search(r"\[\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*\]\s*(.+)", ln)
+        if m:
+            try:
+                s = parse_timestamp(m.group(1))
+                e = max(s + 0.15, parse_timestamp(m.group(2)))
+                body = m.group(3).strip()
+                if body:
+                    out.append(f"[{s:.2f} - {e:.2f}] {body}")
+            except ValueError:
+                continue
+    return "\n".join(out)
+
+
 class KhmerDubEngine:
     def __init__(self, log_cb=None, status_cb=None):
         self.log_cb = log_cb or (lambda msg: None)
@@ -513,7 +583,132 @@ class KhmerDubEngine:
                 time.sleep(2)
         return file_uri
 
-    # ---------- Step 1: Transcribe via Google Gemini ----------
+
+    # ---------- Step 1A: Offline Transcribe via bundled whisper.cpp (NO API KEY) ----------
+    def get_whisper_model_path(self, model_option="tiny", model_dir=None):
+        key = _whisper_model_key(model_option)
+        folder = model_dir or os.path.join(tempfile.gettempdir(), "whisper_models")
+        return os.path.join(folder, f"ggml-{key}.bin")
+
+    def download_whisper_model(self, model_option="tiny", model_dir=None):
+        key = _whisper_model_key(model_option)
+        url = WHISPER_MODEL_URLS[key]
+        out_path = self.get_whisper_model_path(key, model_dir=model_dir)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 20_000_000:
+            self._log(f"Whisper model already ready: {out_path}")
+            return out_path
+
+        part_path = out_path + ".part"
+        self._status(f"Downloading Whisper {key} model...")
+        self._log(f"Downloading {url} -> {out_path}")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        downloaded = 0
+        last_pct = -1
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(part_path, "wb") as f:
+                total = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    self._check_cancel()
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        pct = int(downloaded * 100 / total)
+                        if pct >= last_pct + 5 or pct == 100:
+                            last_pct = pct
+                            self._status(f"Downloading Whisper {key}: {pct}% ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
+            if downloaded < 20_000_000:
+                raise RuntimeError(f"Downloaded Whisper model is too small ({downloaded} bytes).")
+            os.replace(part_path, out_path)
+            self._log(f"Whisper {key} model ready: {os.path.getsize(out_path) / 1048576:.1f} MB")
+            return out_path
+        except Exception:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            raise
+
+    def transcribe_video_offline(self, video_path, model_option="tiny", language="auto", model_dir=None, temp_dir=None):
+        self._check_cancel()
+        if not video_path or not os.path.exists(video_path):
+            raise FileNotFoundError(f"Video not found: {video_path}")
+
+        whisper_bin = find_whisper()
+        if not whisper_bin:
+            raise RuntimeError(
+                "Offline Whisper binary (libwhisper.so) is not bundled in this APK. "
+                "Rebuild with the latest v21 workflow or switch Transcribe Engine to Google Gemini AI."
+            )
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg binary (libffmpeg.so) is required to extract 16 kHz WAV for offline Whisper.")
+
+        model_path = self.download_whisper_model(model_option, model_dir=model_dir)
+        work_dir = temp_dir or tempfile.gettempdir()
+        os.makedirs(work_dir, exist_ok=True)
+        uid = uuid.uuid4().hex[:8]
+        wav_path = os.path.join(work_dir, f"whisper_in_{uid}.wav")
+        out_prefix = os.path.join(work_dir, f"whisper_out_{uid}")
+        out_srt = out_prefix + ".srt"
+
+        try:
+            self._status("Extracting 16 kHz audio (FFmpeg)...")
+            self._log(f"Extracting 16 kHz mono WAV for offline Whisper using {ffmpeg_bin}...")
+            cmd_ff = [
+                ffmpeg_bin, "-y", "-i", video_path,
+                "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                wav_path,
+            ]
+            proc_ff = subprocess.run(cmd_ff, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc_ff.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
+                err_ff = proc_ff.stderr.decode("utf-8", errors="replace").strip()[-240:]
+                raise RuntimeError(f"FFmpeg WAV extraction failed: {err_ff}")
+
+            lang = (language or "auto").strip() or "auto"
+            threads = str(max(1, min(4, os.cpu_count() or 2)))
+            self._status(f"Transcribing offline ({_whisper_model_key(model_option)}, lang={lang})...")
+            self._log(f"Running whisper.cpp: {whisper_bin} -l {lang} -t {threads}")
+            cmd_w = [
+                whisper_bin,
+                "-m", model_path,
+                "-f", wav_path,
+                "-l", lang,
+                "-t", threads,
+                "-osrt",
+                "-of", out_prefix,
+            ]
+            proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            raw_srt = ""
+            if os.path.exists(out_srt) and os.path.getsize(out_srt) > 0:
+                with open(out_srt, "r", encoding="utf-8", errors="replace") as f:
+                    raw_srt = f.read()
+            stdout_txt = proc_w.stdout.decode("utf-8", errors="replace")
+            stderr_txt = proc_w.stderr.decode("utf-8", errors="replace")
+
+            parsed = _parse_srt_or_whisper_stdout(raw_srt or stdout_txt)
+            if not parsed:
+                if proc_w.returncode != 0:
+                    raise RuntimeError(f"Offline Whisper failed (rc={proc_w.returncode}): {stderr_txt.strip()[-260:]}")
+                raise RuntimeError("Offline Whisper finished but detected no speech in the video.")
+
+            line_count = len([ln for ln in parsed.splitlines() if ln.strip()])
+            self._log(f"Offline Whisper complete: {line_count} timed lines.")
+            return parsed
+        finally:
+            for fp in (wav_path, out_srt):
+                if os.path.exists(fp):
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
+
+    # ---------- Step 1B: Transcribe via Google Gemini ----------
     def transcribe_video(self, video_path, api_key, model_name=DEFAULT_GEMINI_MODEL, temp_dir=None):
         self._check_cancel()
         if not video_path or not os.path.exists(video_path):

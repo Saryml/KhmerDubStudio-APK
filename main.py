@@ -37,9 +37,12 @@ from dub_engine import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODELS,
     KhmerDubEngine,
+    TRANSCRIBE_ENGINES,
     TRANSLATION_ENGINES,
     TRANSLATION_STYLES,
     VOICE_MODES,
+    WHISPER_LANGS,
+    WHISPER_MODEL_OPTIONS,
 )
 
 # Replace Kivy's default font, which has no Khmer characters
@@ -191,8 +194,58 @@ class KhmerDubApp(App):
         vid_row.add_widget(btn_browse)
         body.add_widget(vid_row)
 
-        # 2. Google Gemini API Key & Model
-        body.add_widget(self._section_label("2. Google Gemini API Key & Model"))
+        # 1B. Offline Whisper.cpp (No API Key) vs Gemini Transcribe
+        body.add_widget(self._section_label("1B. Transcribe Engine (Offline Whisper = No API Key)"))
+        init_tr_eng = saved.get("transcribe_engine", TRANSCRIBE_ENGINES[0])
+        if init_tr_eng not in TRANSCRIBE_ENGINES:
+            init_tr_eng = TRANSCRIBE_ENGINES[0]
+        self.transcribe_engine_spinner = Spinner(
+            text=init_tr_eng,
+            values=TRANSCRIBE_ENGINES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#0f766e"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.transcribe_engine_spinner)
+
+        w_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        init_w_model = saved.get("whisper_model", WHISPER_MODEL_OPTIONS[0])
+        if init_w_model not in WHISPER_MODEL_OPTIONS:
+            init_w_model = WHISPER_MODEL_OPTIONS[0]
+        self.whisper_model_spinner = Spinner(
+            text=init_w_model,
+            values=WHISPER_MODEL_OPTIONS,
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        init_w_lang = saved.get("whisper_lang", "auto")
+        if init_w_lang not in WHISPER_LANGS:
+            init_w_lang = "auto"
+        self.whisper_lang_spinner = Spinner(
+            text=init_w_lang,
+            values=WHISPER_LANGS,
+            size_hint_x=None,
+            width=dp(68),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        btn_dl_model = Button(
+            text="Download Model",
+            size_hint_x=None,
+            width=dp(120),
+            background_color=get_color_from_hex("#059669"),
+            bold=True,
+            font_size="12sp",
+        )
+        btn_dl_model.bind(on_release=self._start_download_whisper_model)
+        w_row.add_widget(self.whisper_model_spinner)
+        w_row.add_widget(self.whisper_lang_spinner)
+        w_row.add_widget(btn_dl_model)
+        body.add_widget(w_row)
+
+        # 2. Google Gemini API Key & Model (optional for offline Whisper / free Google Translate)
+        body.add_widget(self._section_label("2. Google Gemini API Key & Model (Optional)"))
         self.api_key_input = TextInput(
             text=saved.get("api_key", ""),
             hint_text="AIza... (Required for Transcribe & Gemini Translate)",
@@ -388,6 +441,9 @@ class KhmerDubApp(App):
             "engine": self.engine_spinner.text,
             "style": self.style_spinner.text,
             "voice_mode": self.voice_spinner.text,
+            "transcribe_engine": self.transcribe_engine_spinner.text,
+            "whisper_model": self.whisper_model_spinner.text,
+            "whisper_lang": self.whisper_lang_spinner.text,
         }
         try:
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
@@ -474,10 +530,39 @@ class KhmerDubApp(App):
         self.engine.cancel()
         self._set_status_threadsafe("Stopping...")
 
+    def _start_download_whisper_model(self, *_):
+        if self.is_busy:
+            return
+        w_model = self.whisper_model_spinner.text
+        model_dir = os.path.join(self.user_data_dir, "whisper_models")
+        self._save_config()
+        self.engine.reset_cancel()
+        self._set_busy(True)
+
+        def _worker():
+            try:
+                path = self.engine.download_whisper_model(w_model, model_dir=model_dir)
+                self._set_status_threadsafe("Whisper model downloaded!")
+                self._show_popup("Model Ready", f"Saved offline model:\n{path}")
+            except InterruptedError:
+                self._set_status_threadsafe("Cancelled.")
+            except Exception as e:
+                self._append_log_threadsafe(f"ERROR Download Model: {e}")
+                self._set_status_threadsafe("Model download failed.")
+                self._show_popup("Download Error", str(e))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _start_transcribe(self, *_):
         if self.is_busy:
             return
         vid = self.video_input.text.strip()
+        tr_eng = self.transcribe_engine_spinner.text
+        w_model = self.whisper_model_spinner.text
+        w_lang = self.whisper_lang_spinner.text
+        model_dir = os.path.join(self.user_data_dir, "whisper_models")
         key = self.api_key_input.text.strip()
         model = self.model_spinner.text
         self._save_config()
@@ -486,7 +571,16 @@ class KhmerDubApp(App):
 
         def _worker():
             try:
-                out = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
+                if "Offline" in tr_eng:
+                    out = self.engine.transcribe_video_offline(
+                        vid,
+                        model_option=w_model,
+                        language=w_lang,
+                        model_dir=model_dir,
+                        temp_dir=self.user_data_dir,
+                    )
+                else:
+                    out = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
                 Clock.schedule_once(lambda *_: setattr(self.orig_text, "text", out))
                 self._set_status_threadsafe("Transcribe complete! Tap '2. Translate'.")
             except InterruptedError:

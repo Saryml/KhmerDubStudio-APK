@@ -9,7 +9,7 @@ Standalone Kivy + Buildozer Android project mirroring the core **Transcribe → 
    - **Google Translate (Free)** without needing an API key.
 3. **Render (Khmer TTS + Video Merge):**
    - Generates Khmer speech via `edge-tts` (`km-KH-PisethNeural` for `[M]`, `km-KH-SreymomNeural` for `[F]`).
-   - Exports timestamped Khmer `.srt` subtitles to `/Movies/KhmerDubStudio/`.
+   - Exports timestamped Khmer `.srt` subtitles to `/Download/KhmerDubStudio/`.
    - Merges dubbed audio into the MP4 (and optionally burns subtitles) when `ffmpeg` is available on the device.
 
 ## How to Build the `.apk` (via GitHub Actions)
