@@ -166,8 +166,11 @@ class KhmerDubApp(App):
         body.add_widget(self.api_key_input)
 
         model_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        init_model = saved.get("model", DEFAULT_GEMINI_MODEL)
+        if init_model not in GEMINI_MODELS:
+            init_model = DEFAULT_GEMINI_MODEL
         self.model_spinner = Spinner(
-            text=saved.get("model", DEFAULT_GEMINI_MODEL),
+            text=init_model,
             values=GEMINI_MODELS,
             background_color=get_color_from_hex("#1e293b"),
             color=(1, 1, 1, 1),
@@ -186,8 +189,11 @@ class KhmerDubApp(App):
 
         # 3. Translation & Voice options
         body.add_widget(self._section_label("3. Translate & Voice Options"))
+        init_engine = saved.get("engine", TRANSLATION_ENGINES[0])
+        if init_engine not in TRANSLATION_ENGINES:
+            init_engine = TRANSLATION_ENGINES[0]
         self.engine_spinner = Spinner(
-            text=saved.get("engine", TRANSLATION_ENGINES[0]),
+            text=init_engine,
             values=TRANSLATION_ENGINES,
             size_hint_y=None,
             height=dp(40),
@@ -448,6 +454,7 @@ class KhmerDubApp(App):
             except Exception as e:
                 self._append_log_threadsafe(f"ERROR Transcribe: {e}")
                 self._set_status_threadsafe("Transcribe failed.")
+                self._show_popup("Transcribe Error", str(e))
             finally:
                 self._set_busy(False)
 
@@ -481,6 +488,7 @@ class KhmerDubApp(App):
             except Exception as e:
                 self._append_log_threadsafe(f"ERROR Translate: {e}")
                 self._set_status_threadsafe("Translate failed.")
+                self._show_popup("Translate Error", str(e))
             finally:
                 self._set_busy(False)
 
@@ -520,6 +528,10 @@ class KhmerDubApp(App):
                     msg = f"Saved video: {res['video']}"
                     self._set_status_threadsafe(f"Done! {os.path.basename(res['video'])}")
                     self._show_popup("Render Done", msg)
+                elif res.get("audio"):
+                    msg = f"Saved audio: {res['audio']}\nSaved SRT: {res.get('srt', '')}"
+                    self._set_status_threadsafe(f"Done! {os.path.basename(res['audio'])}")
+                    self._show_popup("Render Done (Audio)", msg)
                 else:
                     msg = f"TTS/SRT saved in: {out_dir}\n(FFmpeg did not merge video.)"
                     self._set_status_threadsafe("TTS/SRT saved (no MP4 merge).")

@@ -1,10 +1,10 @@
 """
 KhmerDub Studio Mobile — Core Backend Engine (Android / Cross-Platform)
-Handles:
-  1. Audio extraction (FFmpeg) & Transcribe via Google Gemini API (with [M]/[F] & timestamps)
-  2. Translate via Google Gemini API (Cambodian dubbing style) OR Google Translate (free GTX)
-  3. Khmer TTS via Edge-TTS (km-KH-PisethNeural & km-KH-SreymomNeural)
-  4. SRT generation & timestamp-synced FFmpeg audio mixing / video muxing
+Aligned with Khmer_Dub_Studio.py v10.0:
+1. Audio extraction (FFmpeg) & Transcribe via Google Gemini API (all models + gemini-auto + live discovery)
+2. Translate via Google Gemini AI (all models + auto fallback on 404/429/503) OR Free Google Translate (gtx/dict-chrome-ex + MyMemory fallback)
+3. Khmer TTS via Edge-TTS (km-KH-PisethNeural & km-KH-SreymomNeural) with 4-step fallback & retry
+4. SRT generation & timestamp-synced FFmpeg audio mixing / video muxing (no Termux required)
 """
 
 import array
@@ -30,7 +30,7 @@ try:
 except ImportError:
     edge_tts = None
 
-# Android gives Python no CA certificates, so load certifi's into every urlopen call
+# Android gives Python no CA certificates, so load certifi's for BOTH urllib and aiohttp/edge-tts
 try:
     import certifi
 
@@ -47,17 +47,50 @@ except ImportError:
 MALE_VOICE_ID = "km-KH-PisethNeural"
 FEMALE_VOICE_ID = "km-KH-SreymomNeural"
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-auto"
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
+    "gemini-auto",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash-lite",
     "gemini-flash-latest",
 ]
 
+GEMINI_AUTO_ENGINE = "Google Gemini Auto (ស្វ័យប្រវត្តិ)"
+GEMINI_38_FLASH_ENGINE = "Google Gemini 3.8 Flash"
+GEMINI_36_FLASH_ENGINE = "Google Gemini 3.6 Flash"
+GEMINI_35_LITE_ENGINE = "Google Gemini 3.5 Flash Lite"
+GEMINI_31_LITE_ENGINE = "Google Gemini 3.1 Flash Lite"
+GEMINI_3_FLASH_ENGINE = "Google Gemini 3 Flash Preview"
+GEMINI_25_LITE_ENGINE = "Google Gemini 2.5 Flash Lite"
+GEMINI_FLASH_LATEST_ENGINE = "Google Gemini Flash Latest"
+GOOGLE_FREE_ENGINE = "Google Translate (Free - No Key)"
+
 TRANSLATION_ENGINES = [
-    "Google Gemini AI (Dubbing Quality)",
-    "Google Translate (Free - No Key)",
+    GEMINI_AUTO_ENGINE,
+    GEMINI_38_FLASH_ENGINE,
+    GEMINI_36_FLASH_ENGINE,
+    GEMINI_35_LITE_ENGINE,
+    GEMINI_31_LITE_ENGINE,
+    GEMINI_3_FLASH_ENGINE,
+    GEMINI_25_LITE_ENGINE,
+    GEMINI_FLASH_LATEST_ENGINE,
+    GOOGLE_FREE_ENGINE,
 ]
+
+ENGINE_GEMINI_MODEL_MAP = {
+    GEMINI_AUTO_ENGINE: "gemini-auto",
+    GEMINI_38_FLASH_ENGINE: "gemini-3.8-flash",
+    GEMINI_36_FLASH_ENGINE: "gemini-3.6-flash",
+    GEMINI_35_LITE_ENGINE: "gemini-3.5-flash-lite",
+    GEMINI_31_LITE_ENGINE: "gemini-3.1-flash-lite",
+    GEMINI_3_FLASH_ENGINE: "gemini-3-flash-preview",
+    GEMINI_25_LITE_ENGINE: "gemini-2.5-flash-lite",
+    GEMINI_FLASH_LATEST_ENGINE: "gemini-flash-latest",
+}
 
 TRANSLATION_STYLES = [
     "រឿងចិនបុរាណ & សម័យ",
@@ -82,6 +115,13 @@ SPEAKER_TAG_RE = re.compile(
 )
 ZERO_WIDTH_RE = re.compile(r"[\u200B-\u200D\uFEFF]")
 SKIP_MARKER_RE = re.compile(r"^\[?\s*(?:SKIP|NO_TRANSLATE|SFX)\s*\]?$", re.IGNORECASE)
+SKIP_INLINE_RE = re.compile(
+    r"(?:\[\s*(?:SKIP|NO_TRANSLATE|SFX)\s*\]|\(\s*(?:SKIP|NO_TRANSLATE|SFX)\s*\)|\{\s*(?:SKIP|NO_TRANSLATE|SFX)\s*\})",
+    re.IGNORECASE,
+)
+THAI_SCRIPT_RE = re.compile(r"[\u0E00-\u0E7F]+")
+VIET_ACCENT_RE = re.compile(r"[\u00C0-\u024F\u1E00-\u1EFF]+")
+ENGLISH_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
 def parse_timestamp(ts_str):
@@ -114,12 +154,10 @@ def strip_speaker_tag(text):
     return tag, raw
 
 
-
 def _clean_timed_line(line):
     s = (line or "").strip()
     if not s or s.startswith("```"):
         return ""
-    # Strip markdown bullets, numbering, and bold markers around timestamps
     s = re.sub(r"^(?:[-*•]+\s+|\d+[.)]\s+)", "", s)
     s = s.replace("**", "").strip()
     return s
@@ -128,7 +166,7 @@ def _clean_timed_line(line):
 def parse_timed_lines(raw_text):
     entries = []
     for line in (raw_text or "").splitlines():
-        s = line.strip()
+        s = _clean_timed_line(line)
         if not s:
             continue
         m = TIMED_LINE_RE.match(s)
@@ -151,7 +189,37 @@ def normalize_khmer_terms(text):
     text = re.sub(r"(?<![A-Za-z])SS(?![A-Za-z])", "អេសអេស", text)
     text = re.sub(r"(?<![A-Za-z])S(?![A-Za-z])", "អេស", text)
     text = re.sub(r"(?<![A-Za-z])boss(?![A-Za-z])", "មេ", text, flags=re.IGNORECASE)
+    text = text.replace("យូหมิง", "យូមីង")
+    text = text.replace("ហ្វាងយាន", "ហ្វាងយូ")
+    text = text.replace("តាសើ", "តើ")
+    text = text.replace("មេមារ", "មេបីសាច")
+    text = text.replace("ក្បាច់មារ", "ក្បាច់បីសាច")
+    text = text.replace("លោកថុង", "លោកប្រព័ន្ធ")
+    text = text.replace("ថុង", "ប្រព័ន្ធ")
+    text = text.replace("ធ្វើតម្រាប់តាម", "ធ្វើត្រាប់តាម")
+    text = text.replace("ធ្វើដម្រាប់តាម", "ធ្វើត្រាប់តាម")
+    text = text.replace("មេដាធមនុស្ស", "មេបិសាច")
     return text.strip()
+
+
+def sanitize_tts_text(raw_text):
+    _, clean_text = strip_speaker_tag(ZERO_WIDTH_RE.sub("", raw_text or ""))
+    if not clean_text or SKIP_MARKER_RE.match(clean_text):
+        return ""
+    clean_text = SKIP_INLINE_RE.sub(" ", clean_text)
+    clean_text = normalize_khmer_terms(clean_text)
+    if THAI_SCRIPT_RE.search(clean_text) and re.search(r"[\u1780-\u17FF]", clean_text):
+        clean_text = THAI_SCRIPT_RE.sub("", clean_text)
+    if VIET_ACCENT_RE.search(clean_text) and re.search(r"[\u1780-\u17FF]", clean_text):
+        clean_text = VIET_ACCENT_RE.sub("", clean_text)
+    if ENGLISH_WORD_RE.search(clean_text) and re.search(r"[\u1780-\u17FF]", clean_text):
+        clean_text = ENGLISH_WORD_RE.sub("", clean_text)
+    clean_text = "".join(ch for ch in clean_text if ch.isprintable())
+    clean_text = re.sub(r"[<>&*#_~`^|\\]+", " ", clean_text)
+    clean_text = re.sub(r"\s+", " ", clean_text).strip()
+    if not re.search(r"[\u1780-\u17FFA-Za-z0-9]", clean_text):
+        return ""
+    return clean_text
 
 
 def style_instruction(style_name):
@@ -218,6 +286,9 @@ class KhmerDubEngine:
         self.log_cb = log_cb or (lambda msg: None)
         self.status_cb = status_cb or (lambda msg: None)
         self.cancel_flag = threading.Event()
+        self._last_good_model = None
+        self._cooldowns = {}
+        self._perm_skip = set()
 
     def reset_cancel(self):
         self.cancel_flag.clear()
@@ -235,93 +306,152 @@ class KhmerDubEngine:
     def _status(self, msg):
         self.status_cb(msg)
 
-    # ---------- Gemini REST Helpers ----------
+    # ---------- Gemini REST Helpers (All models + Auto + Live Discovery) ----------
+    def _discover_gemini_models(self, api_key, timeout=10):
+        clean_key = (api_key or "").strip().strip('"').strip("'")
+        if not clean_key:
+            return []
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(clean_key, safe='')}"
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            found = []
+            for m in data.get("models") or []:
+                methods = m.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                name = str(m.get("name") or "").strip()
+                if name.startswith("models/"):
+                    name = name[7:]
+                low = name.lower()
+                if "gemini" in low and "embedding" not in low and "tts" not in low and "image" not in low:
+                    found.append(name)
+            found.sort(key=lambda x: (0 if "flash" in x.lower() else 1, 0 if "3.8" in x or "3.5" in x else 1, x))
+            return found
+        except Exception:
+            return []
+
+    def _resolve_gemini_model_for_engine(self, engine_name, fallback_model=None):
+        mapped = ENGINE_GEMINI_MODEL_MAP.get((engine_name or "").strip())
+        if mapped:
+            return mapped
+        chosen = (fallback_model or "").strip()
+        return chosen or DEFAULT_GEMINI_MODEL
+
     def _call_gemini_rest(self, api_key, model_name, contents, system_instruction="", timeout=120):
-        clean_key = (api_key or "").strip()
+        clean_key = (api_key or "").strip().strip('"').strip("'")
         if not clean_key:
             raise ValueError("Gemini API Key is required.")
-        model = (model_name or DEFAULT_GEMINI_MODEL).strip()
-        if model.startswith("models/"):
-            model = model[7:]
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(clean_key, safe='')}"
-        )
-        payload = {
-            "contents": contents,
-            "generationConfig": {"temperature": 0.15},
-        }
-        if system_instruction:
-            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        real_models = [m for m in GEMINI_MODELS if m and m.lower() not in ("gemini-auto", "auto")]
+        raw_model = (model_name or DEFAULT_GEMINI_MODEL).strip()
+        if raw_model.startswith("models/"):
+            raw_model = raw_model[7:]
 
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        models_to_try = [model]
-        for fallback in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
-            if fallback not in models_to_try:
-                models_to_try.append(fallback)
+        is_auto = raw_model.lower() in ("gemini-auto", "auto", "")
+        now_mono = time.monotonic()
+        if is_auto:
+            def _rank(m):
+                ready = self._cooldowns.get(m, 0.0) <= now_mono and m not in self._perm_skip
+                is_last = (m == self._last_good_model)
+                return (0 if ready else 1, 0 if is_last else 1, real_models.index(m) if m in real_models else 99)
+            models_to_try = sorted(real_models, key=_rank)
+        else:
+            models_to_try = [raw_model]
+            for m in real_models:
+                if m not in models_to_try:
+                    models_to_try.append(m)
 
-        body = None
+        discovered_once = False
         last_err = None
-        for m_idx, cur_model in enumerate(models_to_try):
+        m_idx = 0
+        while m_idx < len(models_to_try):
+            cur_model = models_to_try[m_idx]
+            m_idx += 1
+            if cur_model in self._perm_skip:
+                continue
+
             cur_url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{urllib.parse.quote(cur_model, safe='')}:generateContent?key={urllib.parse.quote(clean_key, safe='')}"
             )
-            for attempt in range(3):
+            payload = {
+                "contents": contents,
+                "generationConfig": {"temperature": 0.15},
+            }
+            if system_instruction:
+                payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+            if "pro" not in cur_model.lower():
+                payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+
+            for attempt in range(2):
                 self._check_cancel()
-                cur_req = urllib.request.Request(
+                data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
                     cur_url,
                     data=data,
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(cur_req, timeout=timeout) as resp:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
                         body = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    break
+                    self._last_good_model = cur_model
+                    self._cooldowns.pop(cur_model, None)
+                    parts_out = []
+                    for cand in body.get("candidates") or []:
+                        content = cand.get("content") or {}
+                        for p in content.get("parts") or []:
+                            if not p.get("thought") and isinstance(p.get("text"), str):
+                                parts_out.append(p["text"].strip())
+                        if parts_out:
+                            break
+                    return "\n".join(parts_out).strip()
                 except urllib.error.HTTPError as e:
                     err_text = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
                     last_err = f"Gemini HTTP {e.code} ({cur_model}): {err_text[:280]}"
+
+                    # Retry without thinkingConfig if model rejects it
+                    if e.code == 400 and "thinking" in err_text.lower() and "thinkingConfig" in payload.get("generationConfig", {}):
+                        payload["generationConfig"].pop("thinkingConfig", None)
+                        continue
+
+                    # Auto-switch on 404 (deprecated/unavailable model) & discover live models
+                    if e.code == 404:
+                        self._perm_skip.add(cur_model)
+                        self._log(f"Model {cur_model} unavailable (404); trying next model...")
+                        for m_sugg in re.findall(r"use\s+models/([A-Za-z0-9._-]+)", err_text, re.IGNORECASE):
+                            if m_sugg and m_sugg not in models_to_try and m_sugg not in self._perm_skip:
+                                models_to_try.insert(m_idx, m_sugg)
+                        if not discovered_once:
+                            discovered_once = True
+                            for m_live in self._discover_gemini_models(clean_key):
+                                if m_live and m_live not in models_to_try and m_live not in self._perm_skip:
+                                    models_to_try.append(m_live)
+                        break
+
+                    # Retry briefly then fall back to next model on 429 / 503
                     if e.code in (429, 503):
-                        wait_s = 0.0
-                        try:
-                            ra = e.headers.get("Retry-After") if e.headers else None
-                            if ra:
-                                wait_s = min(30.0, float(ra))
-                        except (TypeError, ValueError):
-                            pass
-                        if wait_s <= 0:
-                            wait_s = 4.0 * (2 ** attempt)
-                        if attempt < 2:
-                            self._status(f"Rate limited (429). Retrying in {int(wait_s)}s...")
-                            self._log(f"Gemini {e.code} on {cur_model}; retrying in {int(wait_s)}s ({attempt + 1}/3)...")
+                        self._cooldowns[cur_model] = time.monotonic() + (20.0 if e.code == 429 else 10.0)
+                        if attempt == 0:
+                            wait_s = 3.0
+                            try:
+                                ra = e.headers.get("Retry-After") if e.headers else None
+                                if ra:
+                                    wait_s = min(15.0, float(ra))
+                            except (TypeError, ValueError):
+                                pass
+                            self._status(f"Gemini {e.code} ({cur_model}) — retrying in {int(wait_s)}s...")
+                            self._log(f"Gemini {e.code} on {cur_model}; retrying in {int(wait_s)}s...")
                             time.sleep(wait_s)
                             continue
-                        if m_idx < len(models_to_try) - 1:
-                            self._log(f"Quota/429 on {cur_model}; switching to {models_to_try[m_idx + 1]}...")
-                            break
-                    raise RuntimeError(last_err)
-            if body is not None:
-                break
-        if body is None:
-            raise RuntimeError(last_err or "Gemini request failed.")
+                        self._log(f"Gemini {e.code} on {cur_model}; switching to next model...")
+                        break
 
-        parts_out = []
-        for cand in body.get("candidates") or []:
-            content = cand.get("content") or {}
-            for p in content.get("parts") or []:
-                if not p.get("thought") and isinstance(p.get("text"), str):
-                    parts_out.append(p["text"].strip())
-            if parts_out:
-                break
-        return "\n".join(parts_out).strip()
+                    raise RuntimeError(last_err)
+
+        raise RuntimeError(last_err or "All Gemini models failed (404/429). Check API key or switch to Google Translate (Free).")
 
     def _upload_gemini_file(self, api_key, file_path, mime_type):
         clean_key = (api_key or "").strip()
@@ -367,7 +497,6 @@ class KhmerDubEngine:
         if not file_uri:
             raise RuntimeError("Gemini File API returned no file URI.")
 
-        # Poll until ACTIVE
         if file_name:
             state_url = f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={urllib.parse.quote(clean_key, safe='')}"
             for _ in range(30):
@@ -400,22 +529,39 @@ class KhmerDubEngine:
 
         ffmpeg_bin = find_ffmpeg()
         if ffmpeg_bin:
-            extracted_mp3 = os.path.join(work_dir, f"transcribe_{uuid.uuid4().hex[:8]}.mp3")
+            extracted_m4a = os.path.join(work_dir, f"transcribe_{uuid.uuid4().hex[:8]}.m4a")
             self._status("Extracting audio (FFmpeg)...")
-            self._log("Extracting compact mono MP3 audio for fast transcription...")
+            self._log(f"Extracting compact mono AAC audio using {ffmpeg_bin}...")
             cmd = [
                 ffmpeg_bin, "-y", "-i", video_path,
-                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
-                extracted_mp3,
+                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
+                extracted_m4a,
             ]
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if proc.returncode == 0 and os.path.exists(extracted_mp3) and os.path.getsize(extracted_mp3) > 500:
-                media_path = extracted_mp3
-                mime_type = "audio/mp3"
-                self._log(f"Extracted audio: {os.path.getsize(media_path) / 1024:.0f} KB")
+            if proc.returncode == 0 and os.path.exists(extracted_m4a) and os.path.getsize(extracted_m4a) > 500:
+                extracted_mp3 = extracted_m4a
+                media_path = extracted_m4a
+                mime_type = "audio/mp4"
+                self._log(f"Extracted audio (m4a): {os.path.getsize(media_path) / 1024:.0f} KB")
             else:
-                self._log("FFmpeg audio extract failed; falling back to direct video upload.")
-                extracted_mp3 = None
+                err_tail = proc.stderr.decode("utf-8", errors="replace").strip()[-220:]
+                self._log(f"FFmpeg m4a extract failed (rc={proc.returncode}): {err_tail}")
+                extracted_wav = os.path.join(work_dir, f"transcribe_{uuid.uuid4().hex[:8]}.wav")
+                cmd_w = [
+                    ffmpeg_bin, "-y", "-i", video_path,
+                    "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                    extracted_wav,
+                ]
+                proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc_w.returncode == 0 and os.path.exists(extracted_wav) and os.path.getsize(extracted_wav) > 500:
+                    extracted_mp3 = extracted_wav
+                    media_path = extracted_wav
+                    mime_type = "audio/wav"
+                    self._log(f"Extracted audio (wav): {os.path.getsize(media_path) / 1024:.0f} KB")
+                else:
+                    err_w = proc_w.stderr.decode("utf-8", errors="replace").strip()[-220:]
+                    self._log(f"FFmpeg wav extract failed (rc={proc_w.returncode}): {err_w}; falling back to direct video upload.")
+                    extracted_mp3 = None
 
         try:
             file_size_mb = os.path.getsize(media_path) / (1024 * 1024)
@@ -462,12 +608,10 @@ class KhmerDubEngine:
                 s = _clean_timed_line(ln)
                 if s and TIMED_LINE_RE.match(s):
                     cleaned_lines.append(s)
-            output = "\n".join(cleaned_lines).strip()
-            if not output:
-                output = result.strip()
+            output = "\n".join(cleaned_lines).strip() or result.strip()
             if not output:
                 raise RuntimeError("Gemini returned an empty transcription.")
-            self._log(f"Transcription complete: {len(cleaned_lines)} timed lines.")
+            self._log(f"Transcription complete ({self._last_good_model or model_name}): {len(cleaned_lines)} timed lines.")
             return output
         finally:
             if extracted_mp3 and os.path.exists(extracted_mp3):
@@ -476,33 +620,66 @@ class KhmerDubEngine:
                 except OSError:
                     pass
 
-    # ---------- Step 2: Translate with Google (Gemini or Free Google Translate) ----------
-    def _google_translate_free_line(self, text, source_lang="auto", target_lang="km"):
-        query = urllib.parse.urlencode({
-            "client": "gtx",
-            "sl": source_lang,
-            "tl": target_lang,
-            "dt": "t",
-            "q": text,
-        })
-        url = f"https://translate.googleapis.com/translate_a/single?{query}"
+    # ---------- Step 2: Translate (Gemini All Models OR Free Google Translate + MyMemory) ----------
+    def _mymemory_translate(self, text, source_lang="auto", target_lang="km"):
+        sl = "zh-CN" if source_lang == "auto" and re.search(r"[\u4e00-\u9fff]", text) else ("en" if source_lang == "auto" else source_lang)
+        query = urllib.parse.urlencode({"q": text[:480], "langpair": f"{sl}|{target_lang}"})
+        url = f"https://api.mymemory.translated.net/get?{query}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        for attempt in range(4):
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tr = (data.get("responseData") or {}).get("translatedText")
+        if tr and isinstance(tr, str) and "MYMEMORY WARNING" not in tr.upper():
+            return tr.strip()
+        raise RuntimeError("MyMemory returned empty/quota translation.")
+
+    def _google_translate_free_line(self, text, source_lang="auto", target_lang="km"):
+        clients = ("gtx", "dict-chrome-ex")
+        last_err = None
+        for client in clients:
+            query = urllib.parse.urlencode({
+                "client": client,
+                "sl": source_lang,
+                "tl": target_lang,
+                "dt": "t",
+                "q": text,
+            })
+            url = f"https://translate.googleapis.com/translate_a/single?{query}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            for attempt in range(2):
+                self._check_cancel()
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                        return "".join(p[0] for p in parsed[0] if isinstance(p, list) and p and isinstance(p[0], str)).strip()
+                    return text
+                except urllib.error.HTTPError as e:
+                    last_err = e
+                    if e.code in (429, 503):
+                        if attempt == 0:
+                            self._log(f"Google Translate ({client}) HTTP {e.code}; retrying in 2s...")
+                            time.sleep(2.0)
+                            continue
+                        break
+                    raise
+
+        self._log("Google Translate rate-limited (429); trying MyMemory fallback...")
+        out = []
+        for ln in text.split("\n"):
             self._check_cancel()
+            s = ln.strip()
+            if not s:
+                out.append("")
+                continue
             try:
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
-                    return "".join(p[0] for p in parsed[0] if isinstance(p, list) and p and isinstance(p[0], str)).strip()
-                return text
-            except urllib.error.HTTPError as e:
-                if e.code in (429, 503) and attempt < 3:
-                    wait_s = 2.5 * (2 ** attempt)
-                    self._status(f"Google Translate 429 — retrying in {wait_s:.0f}s...")
-                    self._log(f"Google Translate HTTP {e.code}; waiting {wait_s:.0f}s ({attempt + 1}/4)...")
-                    time.sleep(wait_s)
-                    continue
+                out.append(self._mymemory_translate(s, source_lang=source_lang, target_lang=target_lang))
+            except Exception as me:
+                self._log(f"MyMemory fallback failed: {me}")
+                if last_err:
+                    raise last_err
                 raise
+        return "\n".join(out)
 
     def translate_with_google(
         self,
@@ -517,8 +694,7 @@ class KhmerDubEngine:
         if not lines:
             raise ValueError("Source script is empty. Transcribe or paste text first.")
 
-        # Ensure timestamps exist
-        if not any(TIMED_LINE_RE.match(ln) for ln in lines):
+        if not any(TIMED_LINE_RE.match(_clean_timed_line(ln)) for ln in lines):
             cursor = 0.0
             timed = []
             for ln in lines:
@@ -532,7 +708,7 @@ class KhmerDubEngine:
             self._status("Translating via Google Translate (Free)...")
             parsed_items = []
             for ln in lines:
-                m = TIMED_LINE_RE.match(ln)
+                m = TIMED_LINE_RE.match(_clean_timed_line(ln))
                 if not m:
                     continue
                 s_str, e_str, raw_body = m.group(1), m.group(2), m.group(3)
@@ -557,7 +733,6 @@ class KhmerDubEngine:
                         km = normalize_khmer_terms(km)
                         out_lines.append(f"[{s_str} - {e_str}] {tag + ' ' if tag else ''}{km}")
                 else:
-                    # Fallback to single lines with polite delay to avoid 429
                     for s_str, e_str, tag, body in chunk:
                         self._check_cancel()
                         km = normalize_khmer_terms(self._google_translate_free_line(body, source_lang="auto", target_lang="km"))
@@ -570,6 +745,7 @@ class KhmerDubEngine:
         if not (api_key or "").strip():
             raise ValueError("Gemini API Key is required for Gemini AI translation (or switch to Google Translate Free).")
 
+        resolved_model = self._resolve_gemini_model_for_engine(engine_name, model_name)
         style_rule = style_instruction(style_name)
         batch_size = 45
         all_out = []
@@ -578,8 +754,8 @@ class KhmerDubEngine:
             self._check_cancel()
             batch = lines[start_i:start_i + batch_size]
             end_i = min(total, start_i + len(batch))
-            self._status(f"Translating via Gemini ({start_i + 1}-{end_i}/{total})...")
-            self._log(f"Gemini translating batch {start_i + 1}-{end_i}/{total} ({style_name})...")
+            self._status(f"Translating via {resolved_model} ({start_i + 1}-{end_i}/{total})...")
+            self._log(f"Gemini translating batch {start_i + 1}-{end_i}/{total} ({resolved_model}, {style_name})...")
             sys_inst = (
                 "You are an expert Cambodian movie/drama dubbing scriptwriter translating into natural spoken Khmer. "
                 f"Style: {style_rule} "
@@ -597,7 +773,7 @@ class KhmerDubEngine:
                 + "\n".join(batch)
             )
             contents = [{"role": "user", "parts": [{"text": prompt}]}]
-            resp = self._call_gemini_rest(api_key, model_name, contents, system_instruction=sys_inst, timeout=120)
+            resp = self._call_gemini_rest(api_key, resolved_model, contents, system_instruction=sys_inst, timeout=120)
             matched_batch = []
             for ln in resp.splitlines():
                 s = _clean_timed_line(ln)
@@ -606,11 +782,10 @@ class KhmerDubEngine:
             if matched_batch:
                 all_out.extend(matched_batch)
             else:
-                # Fallback: keep raw lines paired with original timestamps if Gemini dropped formatting
                 raw_lines = [_clean_timed_line(ln) for ln in resp.splitlines() if _clean_timed_line(ln)]
                 if len(raw_lines) == len(batch):
                     for orig_ln, new_ln in zip(batch, raw_lines):
-                        om = TIMED_LINE_RE.match(orig_ln)
+                        om = TIMED_LINE_RE.match(_clean_timed_line(orig_ln))
                         if om:
                             tag, _ = strip_speaker_tag(om.group(3))
                             all_out.append(
@@ -619,12 +794,13 @@ class KhmerDubEngine:
                             )
                 else:
                     self._log(f"Gemini batch {start_i + 1}-{end_i} returned unexpected format: {resp[:200]}")
+
         out_str = "\n".join(all_out).strip()
         if not out_str:
             raise RuntimeError("Translation returned empty output. Check API key, quota, or switch to Google Translate (Free).")
         return out_str
 
-    # ---------- Step 3: Edge-TTS + FFmpeg Render ----------
+    # ---------- Step 3: Edge-TTS (4-step fallback + retry) + FFmpeg Render ----------
     def _pick_voice(self, body, voice_mode, idx):
         tag, clean = strip_speaker_tag(body)
         if "Piseth Only" in voice_mode:
@@ -637,9 +813,49 @@ class KhmerDubEngine:
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
 
-    async def _synth_edge_tts(self, text, voice, out_mp3, rate="+0%"):
-        comm = edge_tts.Communicate(text, voice, rate=rate)
-        await asyncio.wait_for(comm.save(out_mp3), timeout=25.0)
+    async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
+        clean_text = sanitize_tts_text(text)
+        if not clean_text:
+            raise ValueError("Empty TTS text")
+
+        fallback_voice = FEMALE_VOICE_ID if voice == MALE_VOICE_ID else MALE_VOICE_ID
+        plain_text = re.sub(r"[\s.…]+$", "", clean_text).strip() or clean_text
+        strict_khmer = re.sub(r"[។៕៖«»\"'…]+", " ", plain_text)
+        strict_khmer = re.sub(r"[^\u1780-\u17FF0-9A-Za-z\s,.?!]", " ", strict_khmer)
+        strict_khmer = re.sub(r"\s+", " ", strict_khmer).strip() or plain_text
+        khmer_only = re.sub(r"[^\u1780-\u17FF0-9\s]", " ", strict_khmer)
+        khmer_only = re.sub(r"\s+", " ", khmer_only).strip() or strict_khmer
+
+        attempts_plan = [
+            (clean_text, voice, rate, pitch),
+            (strict_khmer, voice, "+0%", "+0Hz"),
+            (khmer_only, voice, "+0%", "+0Hz"),
+            (khmer_only, fallback_voice, "+0%", "+0Hz"),
+        ]
+        last_err = None
+        for plan_idx, (act_txt, act_voice, act_rate, act_pitch) in enumerate(attempts_plan):
+            self._check_cancel()
+            if not re.search(r"[\u1780-\u17FFA-Za-z0-9]", act_txt or ""):
+                continue
+            try:
+                comm = edge_tts.Communicate(act_txt, act_voice, rate=act_rate, pitch=act_pitch)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=25.0)
+                if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
+                    return
+                last_err = RuntimeError("Empty audio file produced by Edge-TTS")
+            except InterruptedError:
+                raise
+            except Exception as e:
+                last_err = e
+                try:
+                    if os.path.exists(out_mp3):
+                        os.remove(out_mp3)
+                except OSError:
+                    pass
+                if plan_idx < len(attempts_plan) - 1:
+                    await asyncio.sleep(0.5 * (plan_idx + 1))
+
+        raise RuntimeError(f"Edge-TTS failed: {last_err}")
 
     def _get_media_duration(self, path):
         ffprobe = find_ffprobe()
@@ -659,8 +875,8 @@ class KhmerDubEngine:
         entries = parse_timed_lines(khmer_text)
         blocks = []
         for idx, (s_sec, e_sec, body) in enumerate(entries, start=1):
-            _, clean = strip_speaker_tag(body)
-            if not clean or SKIP_MARKER_RE.match(clean):
+            clean = sanitize_tts_text(body)
+            if not clean:
                 continue
             blocks.append(f"{idx}\n{format_srt_time(s_sec)} --> {format_srt_time(e_sec)}\n{clean}")
         content = "\n\n".join(blocks) + ("\n" if blocks else "")
@@ -683,10 +899,11 @@ class KhmerDubEngine:
             raise RuntimeError("edge-tts package is not installed.")
         entries = parse_timed_lines(khmer_text)
         if not entries:
-            raise ValueError("No valid [start - end] lines in Khmer Script.")
+            raise ValueError("No valid [start - end] lines in Khmer Script. Translate first or paste timed lines.")
 
         os.makedirs(out_dir, exist_ok=True)
-        base = os.path.splitext(os.path.basename(video_path))[0] if video_path else "khmer_dub"
+        has_video = bool(video_path and os.path.exists(video_path))
+        base = os.path.splitext(os.path.basename(video_path))[0] if has_video else "khmer_dub"
         work_dir = os.path.join(out_dir, f".tmp_{uuid.uuid4().hex[:8]}")
         os.makedirs(work_dir, exist_ok=True)
 
@@ -694,8 +911,9 @@ class KhmerDubEngine:
         self.save_srt(khmer_text, srt_path)
         self._log(f"Saved Khmer subtitles: {srt_path}")
 
-        # Synthesize all Edge-TTS clips
-        clips = []
+        # Synthesize all Edge-TTS clips with 4-step fallback + retry pass
+        clips_map = {}
+        failed_items = []
         last_tts_err = None
         total = len(entries)
         loop = asyncio.new_event_loop()
@@ -704,28 +922,47 @@ class KhmerDubEngine:
             for idx, (s_sec, e_sec, body) in enumerate(entries, start=1):
                 self._check_cancel()
                 voice, clean_txt = self._pick_voice(body, voice_mode, idx - 1)
-                if not clean_txt or SKIP_MARKER_RE.match(clean_txt):
+                clean_txt = sanitize_tts_text(clean_txt)
+                if not clean_txt:
                     continue
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
                 self._status(f"Generating Khmer TTS ({idx}/{total})...")
                 try:
-                    loop.run_until_complete(self._synth_edge_tts(clean_txt, voice, mp3_p))
+                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
                     if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
-                        clips.append((mp3_p, s_sec, e_sec))
+                        clips_map[idx] = (mp3_p, s_sec, e_sec)
                 except Exception as err:
                     last_tts_err = err
+                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p))
                     self._log(f"TTS line #{idx} warning: {err}")
+
+            # Sequential retry pass for any failed clips
+            if failed_items:
+                self._log(f"Retrying {len(failed_items)} failed TTS line(s)...")
+                time.sleep(1.0)
+                for idx, s_sec, e_sec, voice, clean_txt, mp3_p in failed_items:
+                    self._check_cancel()
+                    self._status(f"Retrying TTS line #{idx}...")
+                    try:
+                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                        if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
+                            clips_map[idx] = (mp3_p, s_sec, e_sec)
+                            self._log(f"TTS line #{idx} retry succeeded!")
+                    except Exception as err:
+                        last_tts_err = err
+                        self._log(f"TTS line #{idx} retry failed: {err}")
         finally:
             loop.close()
 
+        clips = [clips_map[k] for k in sorted(clips_map.keys())]
         if not clips:
             shutil.rmtree(work_dir, ignore_errors=True)
             detail = f" ({last_tts_err})" if last_tts_err else ""
             raise RuntimeError(f"No TTS audio clips could be generated{detail}. Check internet connection.")
 
         ffmpeg_bin = find_ffmpeg()
+        self._log(f"FFmpeg binary: {ffmpeg_bin or 'NOT FOUND'}")
         if not ffmpeg_bin:
-            # No FFmpeg binary on device: keep clips + SRT + explain clearly
             saved_audio_dir = os.path.join(out_dir, f"{base}_khmer_clips")
             shutil.copytree(work_dir, saved_audio_dir, dirs_exist_ok=True)
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -735,7 +972,7 @@ class KhmerDubEngine:
         try:
             # Build single 24kHz mono WAV voice track aligned to timestamps
             self._status("Mixing Khmer voice track...")
-            vid_dur = self._get_media_duration(video_path) if (video_path and os.path.exists(video_path)) else 0.0
+            vid_dur = self._get_media_duration(video_path) if has_video else 0.0
             max_end = max(e for _, _, e in clips)
             total_dur = max(vid_dur, max_end + 1.0, 1.0)
 
@@ -782,7 +1019,7 @@ class KhmerDubEngine:
             out_m4a = os.path.join(out_dir, f"{base}_khmer.m4a")
             out_mp4 = os.path.join(out_dir, f"{base}_khmer.mp4")
 
-            if orig_volume > 0.01 and video_path and os.path.exists(video_path):
+            if orig_volume > 0.01 and has_video:
                 self._status("Encoding mixed audio (.m4a)...")
                 fc = (
                     f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_volume:.2f}[a0];"
@@ -813,7 +1050,8 @@ class KhmerDubEngine:
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
 
-            if not (video_path and os.path.exists(video_path)):
+            if not has_video:
+                self._log(f"No video selected; saved audio (.m4a): {out_m4a}")
                 return {"srt": srt_path, "audio": out_m4a, "video": None}
 
             self._status("Merging dubbed audio into video...")
