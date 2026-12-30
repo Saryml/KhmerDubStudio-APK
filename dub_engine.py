@@ -1096,6 +1096,27 @@ class KhmerDubEngine:
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
 
+    def _synth_google_tts_fallback(self, text, out_mp3, lang="km"):
+        """Fallback HTTPS Khmer TTS via Google Translate TTS when Edge-TTS WebSocket times out."""
+        clean = (text or "").strip()[:190]
+        if not clean:
+            return False
+        query = urllib.parse.urlencode({
+            "ie": "UTF-8",
+            "client": "tw-ob",
+            "tl": lang,
+            "q": clean,
+        })
+        url = f"https://translate.google.com/translate_tts?{query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read()
+        if data and len(data) > 400:
+            with open(out_mp3, "wb") as f:
+                f.write(data)
+            return True
+        return False
+
     async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
         clean_text = sanitize_tts_text(text)
         if not clean_text:
@@ -1111,8 +1132,6 @@ class KhmerDubEngine:
 
         attempts_plan = [
             (clean_text, voice, rate, pitch),
-            (strict_khmer, voice, "+0%", "+0Hz"),
-            (khmer_only, voice, "+0%", "+0Hz"),
             (khmer_only, fallback_voice, "+0%", "+0Hz"),
         ]
         last_err = None
@@ -1122,7 +1141,7 @@ class KhmerDubEngine:
                 continue
             try:
                 comm = edge_tts.Communicate(act_txt, act_voice, rate=act_rate, pitch=act_pitch)
-                await asyncio.wait_for(comm.save(out_mp3), timeout=25.0)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=15.0)
                 if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
                     return
                 last_err = RuntimeError("Empty audio file produced by Edge-TTS")
@@ -1136,9 +1155,18 @@ class KhmerDubEngine:
                 except OSError:
                     pass
                 if plan_idx < len(attempts_plan) - 1:
-                    await asyncio.sleep(0.5 * (plan_idx + 1))
+                    await asyncio.sleep(0.5)
 
-        raise RuntimeError(f"Edge-TTS failed: {last_err}")
+        # Fallback: HTTPS Google Translate Khmer TTS (works even when Edge WebSocket times out!)
+        try:
+            self._log(f"Edge-TTS ({type(last_err).__name__}: {last_err}); using Google Khmer TTS fallback...")
+            if self._synth_google_tts_fallback(khmer_only, out_mp3, lang="km"):
+                return
+        except Exception as ge:
+            last_err = f"Edge={type(last_err).__name__}: {last_err} | GoogleTTS={type(ge).__name__}: {ge}"
+
+        detail = f"{type(last_err).__name__}: {last_err}" if isinstance(last_err, Exception) else str(last_err)
+        raise RuntimeError(f"Edge-TTS failed: {detail}")
 
     def _get_media_duration(self, path):
         ffprobe = find_ffprobe()
@@ -1452,3 +1480,64 @@ class KhmerDubEngine:
                     os.remove(list_txt)
                 except OSError:
                     pass
+
+    def split_video_if_long(self, video_path, temp_dir, chunk_seconds=300):
+        """If video is longer than chunk_seconds (+15s tolerance), split into 5-min chunks using fast stream copy."""
+        self._check_cancel()
+        if not video_path or not os.path.isfile(video_path):
+            return [video_path]
+        dur = self._get_media_duration(video_path)
+        if dur <= chunk_seconds + 15:
+            return [video_path]
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            self._log("FFmpeg not found; cannot auto-split long video.")
+            return [video_path]
+
+        stem = os.path.splitext(os.path.basename(video_path))[0]
+        split_dir = os.path.join(temp_dir, f"split_{uuid.uuid4().hex[:6]}")
+        os.makedirs(split_dir, exist_ok=True)
+        pattern = os.path.join(split_dir, f"{stem}_p%03d.mp4")
+
+        self._status(f"Video is {dur / 60:.1f} min — splitting into 5-min parts...")
+        self._log(f"Splitting {os.path.basename(video_path)} ({dur:.1f}s) into {chunk_seconds}s chunks...")
+        cmd = [
+            ffmpeg_bin, "-y", "-i", video_path,
+            "-c", "copy", "-map", "0:v:0", "-map", "0:a?",
+            "-segment_time", str(int(chunk_seconds)),
+            "-f", "segment", "-reset_timestamps", "1",
+            pattern,
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+        parts = sorted(
+            os.path.join(split_dir, fn)
+            for fn in os.listdir(split_dir)
+            if fn.endswith(".mp4") and os.path.getsize(os.path.join(split_dir, fn)) > 1024
+        )
+        if res.returncode == 0 and len(parts) >= 2:
+            self._log(f"Split complete: {len(parts)} parts (~{chunk_seconds // 60} min each).")
+            return parts
+
+        # Fallback: per-chunk -ss / -t stream copy
+        self._log("Segment split failed; trying fallback per-chunk copy...")
+        parts = []
+        start_s = 0.0
+        idx = 0
+        while start_s < dur - 1.0:
+            self._check_cancel()
+            out_p = os.path.join(split_dir, f"{stem}_p{idx:03d}.mp4")
+            cmd_p = [
+                ffmpeg_bin, "-y", "-ss", f"{start_s:.2f}", "-i", video_path,
+                "-t", str(int(chunk_seconds)), "-c", "copy",
+                "-avoid_negative_ts", "make_zero", out_p,
+            ]
+            rp = subprocess.run(cmd_p, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+            if rp.returncode == 0 and os.path.isfile(out_p) and os.path.getsize(out_p) > 1024:
+                parts.append(out_p)
+            start_s += chunk_seconds
+            idx += 1
+        if len(parts) >= 2:
+            self._log(f"Fallback split complete: {len(parts)} parts.")
+            return parts
+        return [video_path]

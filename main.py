@@ -219,6 +219,37 @@ class KhmerDubApp(App):
         ))
         root.add_widget(header)
 
+        # Top action bar: Auto Run Batch + Merge All + Stop (always visible at top!)
+        batch_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        self.btn_auto_batch = Button(
+            text="Auto Run Batch",
+            background_color=get_color_from_hex("#0d9488"),
+            bold=True,
+        )
+        self.btn_auto_batch.bind(on_release=self._start_auto_batch)
+        merge_wrap = BoxLayout(size_hint_x=None, width=dp(106), spacing=dp(2))
+        self.merge_all_cb = CheckBox(active=bool(saved.get("merge_all", False)), size_hint_x=None, width=dp(30))
+        merge_wrap.add_widget(self.merge_all_cb)
+        merge_wrap.add_widget(Label(
+            text="Merge All",
+            font_size="12sp",
+            color=get_color_from_hex("#c4b5fd"),
+            halign="left",
+        ))
+        self.btn_stop_batch = Button(
+            text="Stop",
+            size_hint_x=None,
+            width=dp(64),
+            background_color=get_color_from_hex("#b91c1c"),
+            bold=True,
+            disabled=True,
+        )
+        self.btn_stop_batch.bind(on_release=self._stop_job)
+        batch_row.add_widget(self.btn_auto_batch)
+        batch_row.add_widget(merge_wrap)
+        batch_row.add_widget(self.btn_stop_batch)
+        root.add_widget(batch_row)
+
         # Scrollable main form
         scroll = ScrollView(do_scroll_x=False)
         body = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=(0, dp(2)))
@@ -456,35 +487,7 @@ class KhmerDubApp(App):
         act_row.add_widget(self.btn_stop)
         # Hidden manual step buttons (Auto Run Batch only UI)
 
-        batch_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        self.btn_auto_batch = Button(
-            text="Auto Run Batch (All Videos)",
-            background_color=get_color_from_hex("#0d9488"),
-            bold=True,
-        )
-        self.btn_auto_batch.bind(on_release=self._start_auto_batch)
-        merge_wrap = BoxLayout(size_hint_x=None, width=dp(120), spacing=dp(2))
-        self.merge_all_cb = CheckBox(active=bool(saved.get("merge_all", False)), size_hint_x=None, width=dp(32))
-        merge_wrap.add_widget(self.merge_all_cb)
-        merge_wrap.add_widget(Label(
-            text="Merge All",
-            font_size="12sp",
-            color=get_color_from_hex("#c4b5fd"),
-            halign="left",
-        ))
-        self.btn_stop_batch = Button(
-            text="Stop",
-            size_hint_x=None,
-            width=dp(68),
-            background_color=get_color_from_hex("#b91c1c"),
-            bold=True,
-            disabled=True,
-        )
-        self.btn_stop_batch.bind(on_release=self._stop_job)
-        batch_row.add_widget(self.btn_auto_batch)
-        batch_row.add_widget(merge_wrap)
-        batch_row.add_widget(self.btn_stop_batch)
-        body.add_widget(batch_row)
+
 
         # 5. Scripts kept in memory only (hidden from UI for clean Auto Run layout)
         self.orig_text = TextInput(text="", multiline=True)
@@ -501,17 +504,22 @@ class KhmerDubApp(App):
         )
         root.add_widget(self.status_label)
 
-        self.log_box = TextInput(
+        self.log_scroll = ScrollView(size_hint_y=None, height=dp(150), do_scroll_x=False)
+        self.log_box = Label(
             text="Log ready.\n",
-            readonly=True,
-            multiline=True,
             size_hint_y=None,
-            height=dp(150),
             font_size="12sp",
-            background_color=get_color_from_hex("#0f172a"),
-            foreground_color=get_color_from_hex("#e2e8f0"),
+            color=get_color_from_hex("#e2e8f0"),
+            halign="left",
+            valign="top",
+            padding=(dp(6), dp(6)),
         )
-        root.add_widget(self.log_box)
+        self.log_box.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (max(10, w - dp(12)), None)),
+            texture_size=lambda inst, ts: setattr(inst, "height", max(dp(150), ts[1] + dp(12))),
+        )
+        self.log_scroll.add_widget(self.log_box)
+        root.add_widget(self.log_scroll)
 
         return root
 
@@ -651,10 +659,7 @@ class KhmerDubApp(App):
     def _append_log_threadsafe(self, msg):
         def _add(*_):
             self.log_box.text = (self.log_box.text + f"{msg}\n")[-6000:]
-            lines = self.log_box.text.split("\n")
-            last_row = max(0, len(lines) - 1)
-            self.log_box.cursor = (len(lines[-1]), last_row)
-            self.log_box.scroll_y = max(0, self.log_box.minimum_height - self.log_box.height)
+            self.log_scroll.scroll_y = 0
         Clock.schedule_once(_add)
 
     def _stop_job(self, *_):
@@ -865,50 +870,75 @@ class KhmerDubApp(App):
                 total = len(videos)
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
+                    vstem = os.path.splitext(vname)[0]
                     self._append_log_threadsafe(f"--- [{idx}/{total}] {vname} ---")
 
-                    # 1. Transcribe
-                    self._set_status_threadsafe(f"[{idx}/{total}] Transcribing {vname}...")
-                    if "Offline" in tr_eng:
-                        orig = self.engine.transcribe_video_offline(
-                            vid,
-                            model_option=w_model,
-                            language=w_lang,
-                            model_dir=model_dir,
+                    # Auto-split long videos (> 5 min) into 5-min parts, process each, then merge back
+                    parts = self.engine.split_video_if_long(vid, temp_dir=temp_dir, chunk_seconds=300)
+                    is_split = len(parts) > 1
+                    part_mp4s = []
+                    part_out_dir = os.path.join(temp_dir, f"parts_{idx}") if is_split else out_dir
+                    if is_split:
+                        os.makedirs(part_out_dir, exist_ok=True)
+
+                    for p_i, part_vid in enumerate(parts, start=1):
+                        ptag = f"[{idx}/{total} • Part {p_i}/{len(parts)}]" if is_split else f"[{idx}/{total}]"
+                        # 1. Transcribe
+                        self._set_status_threadsafe(f"{ptag} Transcribing {vname}...")
+                        if "Offline" in tr_eng:
+                            orig = self.engine.transcribe_video_offline(
+                                part_vid,
+                                model_option=w_model,
+                                language=w_lang,
+                                model_dir=model_dir,
+                                temp_dir=temp_dir,
+                            )
+                        else:
+                            orig = self.engine.transcribe_video(part_vid, key, model_name=model, temp_dir=temp_dir)
+                        Clock.schedule_once(lambda *_, t=orig: setattr(self.orig_text, "text", t))
+
+                        # 2. Translate
+                        self._set_status_threadsafe(f"{ptag} Translating {vname}...")
+                        km = self.engine.translate_with_google(
+                            orig,
+                            engine_name=trans_eng,
+                            api_key=key,
+                            model_name=model,
+                            style_name=style,
+                        )
+                        Clock.schedule_once(lambda *_, t=km: setattr(self.khmer_text, "text", t))
+
+                        # 3. Render
+                        self._set_status_threadsafe(f"{ptag} Rendering {vname}...")
+                        res = self.engine.render_dub(
+                            video_path=part_vid,
+                            khmer_text=km,
+                            out_dir=part_out_dir,
+                            voice_mode=voice_mode,
+                            burn_subtitles=burn,
+                            smart_rate_mode=smart_rate_mode,
                             temp_dir=temp_dir,
                         )
-                    else:
-                        orig = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=temp_dir)
-                    Clock.schedule_once(lambda *_, t=orig: setattr(self.orig_text, "text", t))
+                        if is_split:
+                            if res.get("video"):
+                                part_mp4s.append(res["video"])
+                        else:
+                            if res.get("video"):
+                                rendered_mp4s.append(res["video"])
+                            exported_all.extend(_export_to_public_downloads(
+                                [res.get("video"), res.get("audio"), res.get("srt")],
+                                log_cb=self._append_log_threadsafe,
+                            ))
 
-                    # 2. Translate
-                    self._set_status_threadsafe(f"[{idx}/{total}] Translating {vname}...")
-                    km = self.engine.translate_with_google(
-                        orig,
-                        engine_name=trans_eng,
-                        api_key=key,
-                        model_name=model,
-                        style_name=style,
-                    )
-                    Clock.schedule_once(lambda *_, t=km: setattr(self.khmer_text, "text", t))
-
-                    # 3. Render
-                    self._set_status_threadsafe(f"[{idx}/{total}] Rendering {vname}...")
-                    res = self.engine.render_dub(
-                        video_path=vid,
-                        khmer_text=km,
-                        out_dir=out_dir,
-                        voice_mode=voice_mode,
-                        burn_subtitles=burn,
-                        smart_rate_mode=smart_rate_mode,
-                        temp_dir=temp_dir,
-                    )
-                    if res.get("video"):
-                        rendered_mp4s.append(res["video"])
-                    exported_all.extend(_export_to_public_downloads(
-                        [res.get("video"), res.get("audio"), res.get("srt")],
-                        log_cb=self._append_log_threadsafe,
-                    ))
+                    if is_split and part_mp4s:
+                        self._set_status_threadsafe(f"[{idx}/{total}] Merging {len(part_mp4s)} parts for {vname}...")
+                        joined_path = os.path.join(out_dir, f"{vstem}_khmer.mp4")
+                        self.engine.merge_videos(part_mp4s, joined_path)
+                        rendered_mp4s.append(joined_path)
+                        exported_all.extend(_export_to_public_downloads(
+                            [joined_path],
+                            log_cb=self._append_log_threadsafe,
+                        ))
 
                 merged_path = None
                 if merge_all and len(rendered_mp4s) >= 2:
