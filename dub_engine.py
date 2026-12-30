@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import ssl
 import subprocess
 import tempfile
@@ -122,100 +121,12 @@ TRANSLATION_STYLES = [
     "ខ្លីងាយស្រួលបញ្ចូលសំឡេង",
 ]
 
-
-SMART_RATE_MODE_MAP = {
-    "Off (0% • ល្បឿនដើម)": {"enabled": False, "max_tts_pct": 0, "base_offset": 0, "max_atempo": 1.0},
-    "Slow (-10% • យឺតច្បាស់)": {"enabled": True, "max_tts_pct": 8, "base_offset": -10, "max_atempo": 1.08},
-    "Gentle (+10% • ស្រទន់)": {"enabled": True, "max_tts_pct": 10, "base_offset": 0, "max_atempo": 1.12},
-    "Normal (+18% • ណែនាំ)": {"enabled": True, "max_tts_pct": 18, "base_offset": 0, "max_atempo": 1.22},
-    "Medium (+22% • មធ្យម)": {"enabled": True, "max_tts_pct": 22, "base_offset": 4, "max_atempo": 1.27},
-    "Quick (+26% • រហ័ស)": {"enabled": True, "max_tts_pct": 26, "base_offset": 6, "max_atempo": 1.32},
-    "Fast (+32% • លឿនបំផុត)": {"enabled": True, "max_tts_pct": 32, "base_offset": 8, "max_atempo": 1.38},
-}
-SMART_RATE_OPTIONS = list(SMART_RATE_MODE_MAP.keys())
-DEFAULT_SMART_RATE_MODE = "Normal (+18% • ណែនាំ)"
-
-
-def _estimate_khmer_speech_seconds(text):
-    stripped = re.sub(r"\s+", "", text or "")
-    if not stripped:
-        return 0.45
-    kh_chars = len(re.findall(r"[\u1780-\u17FF]", stripped))
-    other_chars = max(0, len(stripped) - kh_chars)
-    punct = len(re.findall(r"[។៕,.!?;:៖]", stripped))
-    units = max(1.0, (kh_chars * 0.78) + (other_chars * 0.85) + (punct * 1.4))
-    return max(0.45, 0.25 + (units * 0.160))
-
-
-def _compute_smart_tts_rate(text, slot_duration, smart_rate_mode=DEFAULT_SMART_RATE_MODE, is_female=False):
-    """Compute per-line voice (rate_str, pitch_str, max_atempo) so each line gets natural Slow/Normal/Fast pacing."""
-    import math
-    cfg = SMART_RATE_MODE_MAP.get(smart_rate_mode or DEFAULT_SMART_RATE_MODE, SMART_RATE_MODE_MAP[DEFAULT_SMART_RATE_MODE])
-    txt = (text or "").strip()
-
-    # Base emotion/character pacing so lines are NOT all one uniform speed
-    rate_pct = int(cfg.get("base_offset", 0))
-    pitch_hz = 0
-    if any(w in txt for w in ("យំ", "សោកសៅ", "ឈឺចាប់", "អាណិត", "ស្លាប់", "បាត់បង់", "ទឹកភ្នែក", "ខូចចិត្ត")):
-        rate_pct -= 8
-        pitch_hz -= 3
-    elif any(w in txt for w in ("ខឹង", "ឆ្កួត", "ស្អប់", "ឈប់ភ្លាម", "សម្លាប់", "ជួយផង", "គ្រោះថ្នាក់")) or txt.count("!") >= 2:
-        rate_pct += 8
-        pitch_hz += 3
-    elif any(w in txt for w in ("សប្បាយ", "អស្ចារ្យ", "ជោគជ័យ", "រីករាយ", "អបអរ")):
-        rate_pct += 5
-        pitch_hz += 2
-    elif "?" in txt or "មែនទេ" in txt or "យ៉ាងម៉េច" in txt:
-        rate_pct += 2
-        pitch_hz += 2
-
-    # Subtle speaker character difference (male slightly calmer, female slightly brighter)
-    if is_female:
-        rate_pct += 2
-        pitch_hz += 1
-    else:
-        rate_pct -= 1
-
-    # Slot-fit adjustment ONLY when Smart Rate is enabled (never speed up short lines unnecessarily)
-    if cfg["enabled"]:
-        est = _estimate_khmer_speech_seconds(txt)
-        slot = max(0.32, float(slot_duration or 1.0))
-        target = max(0.32, slot * 0.88)
-        if est > target:
-            needed = min(int(cfg["max_tts_pct"]), int(math.ceil((est / target - 1.0) * 100.0)))
-            rate_pct = max(rate_pct, needed)
-        elif est < (slot * 0.45) and slot >= 2.2:
-            # Plenty of time in slot -> relax pacing
-            rate_pct = min(rate_pct, -4)
-        max_cap = int(cfg["max_tts_pct"])
-    else:
-        max_cap = 10
-
-    rate_pct = max(-18, min(max_cap, int(round(rate_pct))))
-    pitch_hz = max(-12, min(12, int(round(pitch_hz))))
-    return f"{rate_pct:+d}%", f"{pitch_hz:+d}Hz", float(cfg["max_atempo"])
-
 VOICE_MODES = [
     "Auto [M]/[F] (Piseth & Sreymom)",
+    "Alternating (Male/Female)",
     "Piseth Only (Male)",
     "Sreymom Only (Female)",
-    "Bora (Young Male)",
-    "Dara (Old Male)",
-    "Bopha (Young Female)",
 ]
-
-# Character voices from the desktop studio: Edge pitch/rate changes + FFmpeg tone filters
-PERSONA_PROSODY = {  # name: (pitch Hz, rate %)
-    "bora": (8, 5), "dara": (-10, -4), "bopha": (10, 3),
-    "young_female": (16, 4), "old_female": (-12, -6),
-}
-PERSONA_FILTERS = {
-    "bora": "asetrate=24000*1.045,aresample=24000,atempo=0.9569,equalizer=f=2400:t=q:w=1.2:g=3",
-    "dara": "asetrate=24000*0.955,aresample=24000,atempo=1.0471,equalizer=f=180:t=q:w=1.0:g=4",
-    "bopha": "asetrate=24000*1.055,aresample=24000,atempo=0.9479,equalizer=f=3200:t=q:w=1.2:g=3",
-}
-TAG_PERSONA = {"[BORA]": "bora", "[YM]": "bora", "[DARA]": "dara", "[OM]": "dara",
-               "[BOPHA]": "bopha", "[YF]": "young_female", "[OF]": "old_female"}
 
 TIMED_LINE_RE = re.compile(r"^\[([^\[\]-]+)\s*-\s*([^\[\]]+)\]\s*(.+)$")
 SPEAKER_TAG_RE = re.compile(
@@ -624,16 +535,8 @@ class KhmerDubEngine:
                         break
 
                     raise RuntimeError(last_err)
-                except (TimeoutError, urllib.error.URLError, OSError) as net_err:
-                    last_err = f"Network/Timeout ({cur_model}): {type(net_err).__name__}: {net_err}"
-                    self._log(f"{last_err}; retrying...")
-                    if attempt == 0:
-                        self._status(f"Network timeout — retrying {cur_model}...")
-                        time.sleep(3.0)
-                        continue
-                    break
 
-        raise RuntimeError(last_err or "All Gemini models failed (404/429/timeout). Check internet or API key.")
+        raise RuntimeError(last_err or "All Gemini models failed (404/429). Check API key or switch to Google Translate (Free).")
 
     def _upload_gemini_file(self, api_key, file_path, mime_type):
         clean_key = (api_key or "").strip()
@@ -970,15 +873,8 @@ class KhmerDubEngine:
                             continue
                         break
                     raise
-                except (TimeoutError, urllib.error.URLError, OSError) as net_err:
-                    last_err = net_err
-                    if attempt == 0:
-                        self._log(f"Google Translate ({client}) timeout/network error; retrying in 2s...")
-                        time.sleep(2.0)
-                        continue
-                    break
 
-        self._log("Google Translate rate-limited/timeout; trying MyMemory fallback...")
+        self._log("Google Translate rate-limited (429); trying MyMemory fallback...")
         out = []
         for ln in text.split("\n"):
             self._check_cancel()
@@ -1121,66 +1017,13 @@ class KhmerDubEngine:
             return MALE_VOICE_ID, clean
         if "Sreymom Only" in voice_mode:
             return FEMALE_VOICE_ID, clean
-        if voice_mode.startswith(("Bora", "Dara")):
-            return MALE_VOICE_ID, clean
-        if voice_mode.startswith("Bopha"):
-            return FEMALE_VOICE_ID, clean
+        if "Alternating" in voice_mode:
+            return (MALE_VOICE_ID if idx % 2 == 0 else FEMALE_VOICE_ID), clean
         if tag in ("[F]", "[YF]", "[OF]", "[BOPHA]"):
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
 
-    def _apply_persona_filter(self, mp3_path, persona):
-        ffmpeg, af = find_ffmpeg(), PERSONA_FILTERS.get(persona)
-        if not ffmpeg or not af:
-            return
-        tmp = mp3_path + ".timbre.mp3"
-        try:
-            res = subprocess.run(
-                [ffmpeg, "-y", "-i", mp3_path, "-af", af, "-ar", "24000", "-ac", "1", tmp],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=_bundled_env())
-            if res.returncode == 0 and os.path.getsize(tmp) > 200:
-                os.replace(tmp, mp3_path)
-            else:
-                self._log(f"Voice filter '{persona}' not applied.")
-        except (OSError, subprocess.SubprocessError) as e:
-            self._log(f"Voice filter '{persona}' not applied: {e}")
-
-    def _synth_google_tts(self, text, out_mp3):
-        """Backup Khmer voice (single voice) over plain HTTPS, used when Edge-TTS fails."""
-        chunks, cur = [], ""
-        for word in text.split():
-            while len(word) > 180:  # Khmer often has no spaces
-                cut = 180
-                # never cut just before a vowel sign or after a subscript marker
-                while cut > 1 and ("\u17b4" <= word[cut] <= "\u17d3" or word[cut - 1] == "\u17d2"):
-                    cut -= 1
-                if cur:
-                    chunks.append(cur)
-                    cur = ""
-                chunks.append(word[:cut])
-                word = word[cut:]
-            if cur and len(cur) + len(word) + 1 > 180:
-                chunks.append(cur)
-                cur = word
-            else:
-                cur = f"{cur} {word}".strip()
-        if cur:
-            chunks.append(cur)
-
-        audio = b""
-        for chunk in chunks:
-            self._check_cancel()
-            url = "https://translate.google.com/translate_tts?" + urllib.parse.urlencode(
-                {"ie": "UTF-8", "client": "tw-ob", "tl": "km", "q": chunk})
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                audio += resp.read()
-        if len(audio) <= 200:
-            raise RuntimeError("Empty audio from Google TTS")
-        with open(out_mp3, "wb") as f:
-            f.write(audio)
-
-    async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz", timeout=45.0):
+    async def _synth_edge_tts_fallback(self, text, voice, out_mp3, rate="+0%", pitch="+0Hz"):
         clean_text = sanitize_tts_text(text)
         if not clean_text:
             raise ValueError("Empty TTS text")
@@ -1195,32 +1038,18 @@ class KhmerDubEngine:
 
         attempts_plan = [
             (clean_text, voice, rate, pitch),
+            (strict_khmer, voice, "+0%", "+0Hz"),
+            (khmer_only, voice, "+0%", "+0Hz"),
             (khmer_only, fallback_voice, "+0%", "+0Hz"),
         ]
         last_err = None
-        if getattr(self, "_edge_down", False):
-            attempts_plan = []
         for plan_idx, (act_txt, act_voice, act_rate, act_pitch) in enumerate(attempts_plan):
             self._check_cancel()
             if not re.search(r"[\u1780-\u17FFA-Za-z0-9]", act_txt or ""):
                 continue
-            # A timeout is a network problem, not a voice problem: keep the chosen voice
-            if isinstance(last_err, (asyncio.TimeoutError, OSError)):
-                act_voice = voice
             try:
-                kwargs = {"rate": act_rate, "pitch": act_pitch}
-                if plan_idx > 0:
-                    # Second try over IPv4 only (some mobile networks have broken IPv6)
-                    try:
-                        import aiohttp
-                        comm = edge_tts.Communicate(
-                            act_txt, act_voice,
-                            connector=aiohttp.TCPConnector(family=socket.AF_INET), **kwargs)
-                    except (ImportError, TypeError):
-                        comm = edge_tts.Communicate(act_txt, act_voice, **kwargs)
-                else:
-                    comm = edge_tts.Communicate(act_txt, act_voice, **kwargs)
-                await asyncio.wait_for(comm.save(out_mp3), timeout=timeout)
+                comm = edge_tts.Communicate(act_txt, act_voice, rate=act_rate, pitch=act_pitch)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=25.0)
                 if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
                     return
                 last_err = RuntimeError("Empty audio file produced by Edge-TTS")
@@ -1234,46 +1063,21 @@ class KhmerDubEngine:
                 except OSError:
                     pass
                 if plan_idx < len(attempts_plan) - 1:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.5 * (plan_idx + 1))
 
-        detail = f"{type(last_err).__name__}: {last_err}" if last_err else "skipped"
-        if last_err and not getattr(self, "_edge_down", False):
-            self._edge_down = True
-            self._log(f"Edge-TTS failed ({detail}); using Google Khmer voice for the rest of this render.")
-        try:
-            self._synth_google_tts(clean_text, out_mp3)
-        except InterruptedError:
-            raise
-        except Exception as e:
-            self._edge_down = False  # let the next retry try Edge-TTS again
-            raise RuntimeError(f"Edge-TTS failed: {detail}; Google TTS failed: {type(e).__name__}: {e}")
+        raise RuntimeError(f"Edge-TTS failed: {last_err}")
 
     def _get_media_duration(self, path):
         ffprobe = find_ffprobe()
-        if ffprobe:
-            try:
-                res = subprocess.run(
-                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
-                     "-of", "default=noprint_wrappers=1:nokey=1", path],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
-                )
-                return max(0.0, float((res.stdout or "0").strip()))
-            except Exception:
-                pass
-        # No ffprobe on this device: read the "Duration:" line that ffmpeg prints
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
+        if not ffprobe:
             return 0.0
         try:
             res = subprocess.run(
-                [ffmpeg, "-hide_banner", "-i", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, env=_bundled_env(),
+                [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
             )
-            found = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
-            if not found:
-                return 0.0
-            hours, minutes, seconds = found.groups()
-            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            return max(0.0, float((res.stdout or "0").strip()))
         except Exception:
             return 0.0
 
@@ -1299,8 +1103,6 @@ class KhmerDubEngine:
         orig_volume=0.0,
         ai_volume=1.2,
         burn_subtitles=False,
-        smart_rate_mode=DEFAULT_SMART_RATE_MODE,
-        temp_dir=None,
     ):
         self._check_cancel()
         if edge_tts is None:
@@ -1312,9 +1114,7 @@ class KhmerDubEngine:
         os.makedirs(out_dir, exist_ok=True)
         has_video = bool(video_path and os.path.exists(video_path))
         base = os.path.splitext(os.path.basename(video_path))[0] if has_video else "khmer_dub"
-        temp_root = temp_dir or os.path.join(out_dir, ".temp")
-        os.makedirs(temp_root, exist_ok=True)
-        work_dir = os.path.join(temp_root, f"render_{uuid.uuid4().hex[:8]}")
+        work_dir = os.path.join(out_dir, f".tmp_{uuid.uuid4().hex[:8]}")
         os.makedirs(work_dir, exist_ok=True)
 
         srt_path = os.path.join(out_dir, f"{base}_khmer.srt")
@@ -1322,14 +1122,13 @@ class KhmerDubEngine:
         self._log(f"Saved Khmer subtitles: {srt_path}")
 
         # Synthesize all Edge-TTS clips with 4-step fallback + retry pass
-        self._edge_down = False
         clips_map = {}
+        failed_items = []
+        last_tts_err = None
         total = len(entries)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            pending = []
-            personas = {}
             for idx, (s_sec, e_sec, body) in enumerate(entries, start=1):
                 self._check_cancel()
                 voice, clean_txt = self._pick_voice(body, voice_mode, idx - 1)
@@ -1337,71 +1136,39 @@ class KhmerDubEngine:
                 if not clean_txt:
                     continue
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
-                is_f = (voice == FEMALE_VOICE_ID)
-                tts_rate, tts_pitch, _ = _compute_smart_tts_rate(clean_txt, max(0.30, e_sec - s_sec), smart_rate_mode, is_female=is_f)
+                self._status(f"Generating Khmer TTS ({idx}/{total})...")
+                try:
+                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                    if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
+                        clips_map[idx] = (mp3_p, s_sec, e_sec)
+                except Exception as err:
+                    last_tts_err = err
+                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p))
+                    self._log(f"TTS line #{idx} warning: {err}")
 
-                tag = (strip_speaker_tag(body)[0] or "").upper()
-                persona = TAG_PERSONA.get(tag)
-                for name in ("Bora", "Dara", "Bopha"):
-                    if voice_mode.startswith(name):
-                        persona = name.lower()
-                if "Only" in voice_mode:
-                    persona = None
-                if persona:
-                    hz, pct = PERSONA_PROSODY[persona]
-                    tts_rate = f"{int(tts_rate.rstrip('%')) + pct:+d}%"
-                    tts_pitch = f"{int(tts_pitch[:-2]) + hz:+d}Hz"
-                    personas[idx] = persona
-
-                pending.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch))
-
-            # Round 1 tries every line once. Failed lines are skipped, then
-            # retried in later rounds until all succeed; Stop cancels.
-            total_lines = len(pending)
-            round_no = 0
-            stalled_rounds = 0
-            last_tts_error = ""
-            while pending:
-                round_no += 1
-                failed = []
-                for item in pending:
-                    idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch = item
+            # Sequential retry pass for any failed clips
+            if failed_items:
+                self._log(f"Retrying {len(failed_items)} failed TTS line(s)...")
+                time.sleep(1.0)
+                for idx, s_sec, e_sec, voice, clean_txt, mp3_p in failed_items:
                     self._check_cancel()
-                    self._status(f"Khmer TTS line #{idx}, round {round_no} ({len(clips_map)}/{total_lines} done)...")
+                    self._status(f"Retrying TTS line #{idx}...")
                     try:
-                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch, timeout=min(90.0, 30.0 + 15.0 * round_no)))
+                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
-                            self._apply_persona_filter(mp3_p, personas.get(idx))
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
-                            continue
-                        err = RuntimeError("Empty audio file")
-                    except InterruptedError:
-                        raise
-                    except Exception as e:
-                        err = e
-                    last_tts_error = str(err)
-                    self._log(f"TTS line #{idx} skipped for now: {err}")
-                    failed.append(item)
-                    # Nothing has worked yet: stop early instead of waiting on every line
-                    if not clips_map and len(failed) >= 3:
-                        raise RuntimeError(
-                            f"Cannot reach Edge-TTS ({last_tts_error}). "
-                            "Try another network or a VPN, and check the phone's date/time.")
-                stalled_rounds = stalled_rounds + 1 if len(failed) == len(pending) else 0
-                if stalled_rounds >= 4:
-                    raise RuntimeError(f"{len(failed)} TTS line(s) still failing: {last_tts_error}")
-                pending = failed
-                if pending:
-                    delay = min(30, 2 * round_no)
-                    self._log(f"Retrying {len(pending)} skipped line(s) in {delay}s (press Stop to cancel).")
-                    self.cancel_flag.wait(delay)
+                            self._log(f"TTS line #{idx} retry succeeded!")
+                    except Exception as err:
+                        last_tts_err = err
+                        self._log(f"TTS line #{idx} retry failed: {err}")
         finally:
             loop.close()
 
         clips = [clips_map[k] for k in sorted(clips_map.keys())]
         if not clips:
             shutil.rmtree(work_dir, ignore_errors=True)
-            raise RuntimeError("No speakable Khmer text found in the transcript.")
+            detail = f" ({last_tts_err})" if last_tts_err else ""
+            raise RuntimeError(f"No TTS audio clips could be generated{detail}. Check internet connection.")
 
         ffmpeg_bin = find_ffmpeg()
         self._log(f"FFmpeg binary: {ffmpeg_bin or 'NOT FOUND'}")
@@ -1418,35 +1185,22 @@ class KhmerDubEngine:
             vid_dur = self._get_media_duration(video_path) if has_video else 0.0
             max_end = max(e for _, _, e in clips)
             total_dur = max(vid_dur, max_end + 1.0, 1.0)
-            self._log(f"Video length: {vid_dur:.1f}s, last Khmer line ends at {max_end:.1f}s")
 
             sr = 24000
             total_samples = int(round(total_dur * sr))
             voice_wav = os.path.join(work_dir, "voice_track.wav")
             buf = bytearray(total_samples * 2)
 
-            sr_cfg = SMART_RATE_MODE_MAP.get(smart_rate_mode or DEFAULT_SMART_RATE_MODE, SMART_RATE_MODE_MAP[DEFAULT_SMART_RATE_MODE])
-            sr_max_atempo = float(sr_cfg["max_atempo"])
-            for c_i, (clip_p, s_sec, e_sec) in enumerate(clips):
+            for clip_p, s_sec, _ in clips:
                 self._check_cancel()
-                af_parts = []
-                if sr_cfg["enabled"] and sr_max_atempo > 1.01:
-                    next_s = clips[c_i + 1][1] if c_i + 1 < len(clips) else total_dur
-                    gap_dur = max(0.25, (next_s - s_sec) - 0.04)
-                    clip_dur = self._get_media_duration(clip_p)
-                    if clip_dur > gap_dur:
-                        ratio = min(sr_max_atempo, clip_dur / gap_dur)
-                        if ratio > 1.02:
-                            af_parts.append(f"atempo={ratio:.3f}")
-                af_parts.append(f"volume={ai_volume:.2f}")
                 proc = subprocess.run(
                     [
                         ffmpeg_bin, "-v", "error", "-i", clip_p,
-                        "-af", ",".join(af_parts),
+                        "-af", f"volume={ai_volume:.2f}",
                         "-f", "s16le", "-acodec", "pcm_s16le",
                         "-ar", str(sr), "-ac", "1", "pipe:1",
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 pcm = proc.stdout
                 if not pcm:
@@ -1489,7 +1243,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1501,7 +1255,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1519,7 +1273,7 @@ class KhmerDubEngine:
                     "-vf", f"subtitles='{esc_srt}':fontsdir='{fonts_dir}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-c:a", "copy", "-movflags", "+faststart",
+                    "-c:a", "copy", "-shortest", "-movflags", "+faststart",
                     out_mp4,
                 ]
             else:
@@ -1527,7 +1281,7 @@ class KhmerDubEngine:
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "copy", "-c:a", "copy",
-                    "-movflags", "+faststart",
+                    "-shortest", "-movflags", "+faststart",
                     out_mp4,
                 ]
             res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
@@ -1539,10 +1293,10 @@ class KhmerDubEngine:
                             ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                             "-map", "0:v:0", "-map", "1:a:0",
                             "-c:v", "copy", "-c:a", "copy",
-                            "-movflags", "+faststart",
+                            "-shortest", "-movflags", "+faststart",
                             out_mp4,
                         ],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     )
                 if res.returncode != 0:
                     raise RuntimeError(f"FFmpeg merge failed: {res.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1607,64 +1361,3 @@ class KhmerDubEngine:
                     os.remove(list_txt)
                 except OSError:
                     pass
-
-    def split_video_if_long(self, video_path, temp_dir, chunk_seconds=300):
-        """If video is longer than chunk_seconds (+15s tolerance), split into 5-min chunks using fast stream copy."""
-        self._check_cancel()
-        if not video_path or not os.path.isfile(video_path):
-            return [video_path]
-        dur = self._get_media_duration(video_path)
-        if dur <= chunk_seconds + 15:
-            return [video_path]
-
-        ffmpeg_bin = find_ffmpeg()
-        if not ffmpeg_bin:
-            self._log("FFmpeg not found; cannot auto-split long video.")
-            return [video_path]
-
-        stem = os.path.splitext(os.path.basename(video_path))[0]
-        split_dir = os.path.join(temp_dir, f"split_{uuid.uuid4().hex[:6]}")
-        os.makedirs(split_dir, exist_ok=True)
-        pattern = os.path.join(split_dir, f"{stem}_p%03d.mp4")
-
-        self._status(f"Video is {dur / 60:.1f} min — splitting into 5-min parts...")
-        self._log(f"Splitting {os.path.basename(video_path)} ({dur:.1f}s) into {chunk_seconds}s chunks...")
-        cmd = [
-            ffmpeg_bin, "-y", "-i", video_path,
-            "-c", "copy", "-map", "0:v:0", "-map", "0:a?",
-            "-segment_time", str(int(chunk_seconds)),
-            "-f", "segment", "-reset_timestamps", "1",
-            pattern,
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
-        parts = sorted(
-            os.path.join(split_dir, fn)
-            for fn in os.listdir(split_dir)
-            if fn.endswith(".mp4") and os.path.getsize(os.path.join(split_dir, fn)) > 1024
-        )
-        if res.returncode == 0 and len(parts) >= 2:
-            self._log(f"Split complete: {len(parts)} parts (~{chunk_seconds // 60} min each).")
-            return parts
-
-        # Fallback: per-chunk -ss / -t stream copy
-        self._log("Segment split failed; trying fallback per-chunk copy...")
-        parts = []
-        start_s = 0.0
-        idx = 0
-        while start_s < dur - 1.0:
-            self._check_cancel()
-            out_p = os.path.join(split_dir, f"{stem}_p{idx:03d}.mp4")
-            cmd_p = [
-                ffmpeg_bin, "-y", "-ss", f"{start_s:.2f}", "-i", video_path,
-                "-t", str(int(chunk_seconds)), "-c", "copy",
-                "-avoid_negative_ts", "make_zero", out_p,
-            ]
-            rp = subprocess.run(cmd_p, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
-            if rp.returncode == 0 and os.path.isfile(out_p) and os.path.getsize(out_p) > 1024:
-                parts.append(out_p)
-            start_s += chunk_seconds
-            idx += 1
-        if len(parts) >= 2:
-            self._log(f"Fallback split complete: {len(parts)} parts.")
-            return parts
-        return [video_path]

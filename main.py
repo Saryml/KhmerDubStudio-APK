@@ -40,8 +40,6 @@ from dub_engine import (
     TRANSCRIBE_ENGINES,
     TRANSLATION_ENGINES,
     TRANSLATION_STYLES,
-    DEFAULT_SMART_RATE_MODE,
-    SMART_RATE_OPTIONS,
     VOICE_MODES,
     WHISPER_LANGS,
     WHISPER_MODEL_OPTIONS,
@@ -56,53 +54,6 @@ LabelBase.register(
 )
 
 Window.clearcolor = get_color_from_hex("#090d16")
-
-
-
-_wake_lock_ref = None
-
-
-def _set_keep_alive(enabled, log_cb=None):
-    """Keep screen on & CPU awake on Android while Auto Run / Render is active."""
-    global _wake_lock_ref
-    if platform != "android":
-        return
-    try:
-        from android.runnable import run_on_ui_thread
-        from jnius import autoclass
-
-        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
-        Context = autoclass("android.content.Context")
-        PowerManager = autoclass("android.os.PowerManager")
-        activity = PythonActivity.mActivity
-
-        @run_on_ui_thread
-        def _toggle_screen():
-            try:
-                win = activity.getWindow()
-                if enabled:
-                    win.addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
-                else:
-                    win.clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
-            except Exception:
-                pass
-
-        _toggle_screen()
-
-        if enabled:
-            if _wake_lock_ref is None:
-                pm = activity.getSystemService(Context.POWER_SERVICE)
-                _wake_lock_ref = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KhmerDubStudio::KeepAlive")
-                _wake_lock_ref.setReferenceCounted(False)
-            if not _wake_lock_ref.isHeld():
-                _wake_lock_ref.acquire(6 * 60 * 60 * 1000)  # up to 6 hours safety cap
-        else:
-            if _wake_lock_ref is not None and _wake_lock_ref.isHeld():
-                _wake_lock_ref.release()
-    except Exception as e:
-        if log_cb:
-            log_cb(f"Keep-alive note: {e}")
 
 
 def _request_android_permissions():
@@ -144,59 +95,6 @@ def _app_writable_output_dir(fallback_dir=None):
     return fallback_dir or "."
 
 
-def _app_temp_cache_dir(fallback_dir=None):
-    """Return Download/KhmerDubStudio/.temp if writable on Android, otherwise app-owned .temp."""
-    candidates = []
-    if platform == "android":
-        try:
-            from android.storage import primary_external_storage_path
-            candidates.append(os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio", ".temp"))
-        except Exception:
-            pass
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
-            if ext_dir is not None:
-                candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), ".temp"))
-        except Exception:
-            pass
-    if fallback_dir:
-        candidates.append(os.path.join(fallback_dir, ".temp"))
-    candidates.append(os.path.join(os.path.expanduser("~"), "KhmerDubStudio_Outputs", ".temp"))
-    for td in candidates:
-        try:
-            os.makedirs(td, exist_ok=True)
-            probe = os.path.join(td, ".probe")
-            with open(probe, "w") as f:
-                f.write("ok")
-            os.remove(probe)
-            return td
-        except Exception:
-            continue
-    return fallback_dir or "."
-
-
-def _clean_temp_dir(temp_dir, log_cb=None):
-    """Delete all temporary files/subfolders inside temp_dir after a job finishes."""
-    import shutil
-    if not temp_dir or not os.path.isdir(temp_dir):
-        return
-    removed = 0
-    for name in os.listdir(temp_dir):
-        path = os.path.join(temp_dir, name)
-        try:
-            if os.path.isdir(path):
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                os.remove(path)
-            removed += 1
-        except OSError:
-            pass
-    if log_cb and removed:
-        log_cb(f"Cleaned {removed} temp item(s) from {temp_dir}")
-
-
 def _export_to_public_downloads(file_paths, log_cb=None):
     """Best-effort copy of rendered files to /sdcard/Download/KhmerDubStudio with unique names if locked."""
     if platform != "android":
@@ -218,24 +116,22 @@ def _export_to_public_downloads(file_paths, log_cb=None):
             continue
         name = os.path.basename(src)
         stem, ext = os.path.splitext(name)
-        # A file left by an earlier install cannot be overwritten (Errno 17 or 13),
-        # and may be invisible to os.path.exists, so just try the next name.
-        names = [name, f"{stem}_{stamp}{ext}"]
-        names += [f"{stem}_{stamp}_{n}{ext}" for n in range(2, 6)]
-        error = None
-        for candidate in names:
-            dst = os.path.join(pub_dir, candidate)
+        dst = os.path.join(pub_dir, name)
+        try:
+            shutil.copy2(src, dst)
+            saved.append(dst)
+        except PermissionError:
+            # Scoped Storage blocks overwriting files owned by a previous install -> use unique timestamped filename
             try:
-                shutil.copyfile(src, dst)
-                saved.append(dst)
+                dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
+                shutil.copy2(src, dst2)
+                saved.append(dst2)
+            except Exception as e2:
                 if log_cb:
-                    log_cb(f"Saved to Download/KhmerDubStudio/{candidate}")
-                break
-            except OSError as e:
-                error = e
-        else:
+                    log_cb(f"Note: Could not copy {name} to Download ({e2}).")
+        except Exception as e:
             if log_cb:
-                log_cb(f"Note: Could not copy {name} to Download ({error}).")
+                log_cb(f"Note: Could not copy {name} to Download ({e}).")
     return saved
 
 
@@ -267,37 +163,6 @@ class KhmerDubApp(App):
             valign="middle",
         ))
         root.add_widget(header)
-
-        # Top action bar: Auto Run Batch + Merge All + Stop (always visible at top!)
-        batch_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
-        self.btn_auto_batch = Button(
-            text="Auto Run Batch",
-            background_color=get_color_from_hex("#0d9488"),
-            bold=True,
-        )
-        self.btn_auto_batch.bind(on_release=self._start_auto_batch)
-        merge_wrap = BoxLayout(size_hint_x=None, width=dp(106), spacing=dp(2))
-        self.merge_all_cb = CheckBox(active=bool(saved.get("merge_all", False)), size_hint_x=None, width=dp(30))
-        merge_wrap.add_widget(self.merge_all_cb)
-        merge_wrap.add_widget(Label(
-            text="Merge All",
-            font_size="12sp",
-            color=get_color_from_hex("#c4b5fd"),
-            halign="left",
-        ))
-        self.btn_stop_batch = Button(
-            text="Stop",
-            size_hint_x=None,
-            width=dp(64),
-            background_color=get_color_from_hex("#b91c1c"),
-            bold=True,
-            disabled=True,
-        )
-        self.btn_stop_batch.bind(on_release=self._stop_job)
-        batch_row.add_widget(self.btn_auto_batch)
-        batch_row.add_widget(merge_wrap)
-        batch_row.add_widget(self.btn_stop_batch)
-        root.add_widget(batch_row)
 
         # Scrollable main form
         scroll = ScrollView(do_scroll_x=False)
@@ -465,7 +330,7 @@ class KhmerDubApp(App):
         body.add_widget(self.style_spinner)
 
         self.voice_spinner = Spinner(
-            text=saved.get("voice_mode") if saved.get("voice_mode") in VOICE_MODES else VOICE_MODES[0],
+            text=saved.get("voice_mode", VOICE_MODES[0]),
             values=VOICE_MODES,
             size_hint_y=None,
             height=dp(40),
@@ -473,20 +338,6 @@ class KhmerDubApp(App):
             color=(1, 1, 1, 1),
         )
         body.add_widget(self.voice_spinner)
-
-        init_sr = saved.get("smart_rate_mode", DEFAULT_SMART_RATE_MODE)
-        if init_sr not in SMART_RATE_OPTIONS:
-            init_sr = DEFAULT_SMART_RATE_MODE
-        self.smart_rate_spinner = Spinner(
-            text=init_sr,
-            values=SMART_RATE_OPTIONS,
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#0f766e"),
-            color=(1, 1, 1, 1),
-        )
-        body.add_widget(self._section_label("Smart Rate (Auto-sync voice speed)"))
-        body.add_widget(self.smart_rate_spinner)
 
         burn_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
         self.burn_sub_cb = CheckBox(active=False, size_hint_x=None, width=dp(36))
@@ -534,13 +385,52 @@ class KhmerDubApp(App):
         act_row.add_widget(self.btn_translate)
         act_row.add_widget(self.btn_render)
         act_row.add_widget(self.btn_stop)
-        # Hidden manual step buttons (Auto Run Batch only UI)
+        body.add_widget(act_row)
 
+        batch_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        self.btn_auto_batch = Button(
+            text="Auto Run Batch (All Videos)",
+            background_color=get_color_from_hex("#0d9488"),
+            bold=True,
+        )
+        self.btn_auto_batch.bind(on_release=self._start_auto_batch)
+        merge_wrap = BoxLayout(size_hint_x=None, width=dp(120), spacing=dp(2))
+        self.merge_all_cb = CheckBox(active=bool(saved.get("merge_all", False)), size_hint_x=None, width=dp(32))
+        merge_wrap.add_widget(self.merge_all_cb)
+        merge_wrap.add_widget(Label(
+            text="Merge All",
+            font_size="12sp",
+            color=get_color_from_hex("#c4b5fd"),
+            halign="left",
+        ))
+        batch_row.add_widget(self.btn_auto_batch)
+        batch_row.add_widget(merge_wrap)
+        body.add_widget(batch_row)
 
+        # 5. Scripts
+        body.add_widget(self._section_label("Original Script ([start - end] [M/F] text)"))
+        self.orig_text = TextInput(
+            text="",
+            hint_text="Transcribed script appears here...",
+            multiline=True,
+            size_hint_y=None,
+            height=dp(150),
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#e2e8f0"),
+        )
+        body.add_widget(self.orig_text)
 
-        # 5. Scripts kept in memory only (hidden from UI for clean Auto Run layout)
-        self.orig_text = TextInput(text="", multiline=True)
-        self.khmer_text = TextInput(text="", multiline=True)
+        body.add_widget(self._section_label("Khmer Script (Dubbed Translation)"))
+        self.khmer_text = TextInput(
+            text="",
+            hint_text="Translated Khmer script appears here...",
+            multiline=True,
+            size_hint_y=None,
+            height=dp(150),
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#fef08a"),
+        )
+        body.add_widget(self.khmer_text)
 
         # 6. Status & Log
         self.status_label = Label(
@@ -553,22 +443,17 @@ class KhmerDubApp(App):
         )
         root.add_widget(self.status_label)
 
-        self.log_scroll = ScrollView(size_hint_y=None, height=dp(150), do_scroll_x=False)
-        self.log_box = Label(
+        self.log_box = TextInput(
             text="Log ready.\n",
+            readonly=True,
+            multiline=True,
             size_hint_y=None,
+            height=dp(150),
             font_size="12sp",
-            color=get_color_from_hex("#e2e8f0"),
-            halign="left",
-            valign="top",
-            padding=(dp(6), dp(6)),
+            background_color=get_color_from_hex("#0f172a"),
+            foreground_color=get_color_from_hex("#e2e8f0"),
         )
-        self.log_box.bind(
-            width=lambda inst, w: setattr(inst, "text_size", (max(10, w - dp(12)), None)),
-            texture_size=lambda inst, ts: setattr(inst, "height", max(dp(150), ts[1] + dp(12))),
-        )
-        self.log_scroll.add_widget(self.log_box)
-        root.add_widget(self.log_scroll)
+        root.add_widget(self.log_box)
 
         return root
 
@@ -604,7 +489,6 @@ class KhmerDubApp(App):
             "whisper_model": self.whisper_model_spinner.text,
             "whisper_lang": self.whisper_lang_spinner.text,
             "merge_all": bool(self.merge_all_cb.active),
-            "smart_rate_mode": self.smart_rate_spinner.text,
         }
         try:
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
@@ -669,13 +553,11 @@ class KhmerDubApp(App):
     def _set_busy(self, busy):
         def _apply(*_):
             self.is_busy = busy
-            _set_keep_alive(busy, log_cb=self._append_log_threadsafe)
             self.btn_transcribe.disabled = busy
             self.btn_translate.disabled = busy
             self.btn_render.disabled = busy
             self.btn_auto_batch.disabled = busy
             self.btn_stop.disabled = not busy
-            self.btn_stop_batch.disabled = not busy
         Clock.schedule_once(_apply)
 
     def _set_status_threadsafe(self, msg):
@@ -709,7 +591,10 @@ class KhmerDubApp(App):
     def _append_log_threadsafe(self, msg):
         def _add(*_):
             self.log_box.text = (self.log_box.text + f"{msg}\n")[-6000:]
-            self.log_scroll.scroll_y = 0
+            lines = self.log_box.text.split("\n")
+            last_row = max(0, len(lines) - 1)
+            self.log_box.cursor = (len(lines[-1]), last_row)
+            self.log_box.scroll_y = max(0, self.log_box.minimum_height - self.log_box.height)
         Clock.schedule_once(_add)
 
     def _stop_job(self, *_):
@@ -758,17 +643,15 @@ class KhmerDubApp(App):
         def _worker():
             try:
                 if "Offline" in tr_eng:
-                    temp_dir = _app_temp_cache_dir(fallback_dir=self.user_data_dir)
                     out = self.engine.transcribe_video_offline(
                         vid,
                         model_option=w_model,
                         language=w_lang,
                         model_dir=model_dir,
-                        temp_dir=temp_dir,
+                        temp_dir=self.user_data_dir,
                     )
                 else:
-                    temp_dir = _app_temp_cache_dir(fallback_dir=self.user_data_dir)
-                    out = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=temp_dir)
+                    out = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
                 Clock.schedule_once(lambda *_: setattr(self.orig_text, "text", out))
                 self._set_status_threadsafe("Transcribe complete! Tap '2. Translate'.")
             except InterruptedError:
@@ -778,7 +661,6 @@ class KhmerDubApp(App):
                 self._set_status_threadsafe("Transcribe failed.")
                 self._show_popup("Transcribe Error", str(e))
             finally:
-                _clean_temp_dir(_app_temp_cache_dir(fallback_dir=self.user_data_dir), log_cb=self._append_log_threadsafe)
                 self._set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -826,7 +708,6 @@ class KhmerDubApp(App):
             voice_mode = self.voice_spinner.text
             burn = bool(self.burn_sub_cb.active)
             out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
-            temp_dir = _app_temp_cache_dir(fallback_dir=self.user_data_dir)
             self._save_config()
             self.engine.reset_cancel()
             self._set_busy(True)
@@ -847,8 +728,6 @@ class KhmerDubApp(App):
                     out_dir=out_dir,
                     voice_mode=voice_mode,
                     burn_subtitles=burn,
-                    smart_rate_mode=smart_rate_mode,
-                    temp_dir=temp_dir,
                 )
                 exported = _export_to_public_downloads(
                     [res.get("video"), res.get("audio"), res.get("srt")],
@@ -875,7 +754,6 @@ class KhmerDubApp(App):
                 self._set_status_threadsafe("Render failed.")
                 self._show_popup("Render Error", err)
             finally:
-                _clean_temp_dir(temp_dir, log_cb=self._append_log_threadsafe)
                 self._set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -901,11 +779,9 @@ class KhmerDubApp(App):
         key = self.api_key_input.text.strip()
         model = self.model_spinner.text
         voice_mode = self.voice_spinner.text
-        smart_rate_mode = self.smart_rate_spinner.text
         burn = bool(self.burn_sub_cb.active)
         merge_all = bool(self.merge_all_cb.active)
         out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
-        temp_dir = _app_temp_cache_dir(fallback_dir=self.user_data_dir)
 
         self._save_config()
         self.engine.reset_cancel()
@@ -920,75 +796,48 @@ class KhmerDubApp(App):
                 total = len(videos)
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
-                    vstem = os.path.splitext(vname)[0]
                     self._append_log_threadsafe(f"--- [{idx}/{total}] {vname} ---")
 
-                    # Auto-split long videos (> 5 min) into 5-min parts, process each, then merge back
-                    parts = self.engine.split_video_if_long(vid, temp_dir=temp_dir, chunk_seconds=300)
-                    is_split = len(parts) > 1
-                    part_mp4s = []
-                    part_out_dir = os.path.join(temp_dir, f"parts_{idx}") if is_split else out_dir
-                    if is_split:
-                        os.makedirs(part_out_dir, exist_ok=True)
-
-                    for p_i, part_vid in enumerate(parts, start=1):
-                        ptag = f"[{idx}/{total} • Part {p_i}/{len(parts)}]" if is_split else f"[{idx}/{total}]"
-                        # 1. Transcribe
-                        self._set_status_threadsafe(f"{ptag} Transcribing {vname}...")
-                        if "Offline" in tr_eng:
-                            orig = self.engine.transcribe_video_offline(
-                                part_vid,
-                                model_option=w_model,
-                                language=w_lang,
-                                model_dir=model_dir,
-                                temp_dir=temp_dir,
-                            )
-                        else:
-                            orig = self.engine.transcribe_video(part_vid, key, model_name=model, temp_dir=temp_dir)
-                        Clock.schedule_once(lambda *_, t=orig: setattr(self.orig_text, "text", t))
-
-                        # 2. Translate
-                        self._set_status_threadsafe(f"{ptag} Translating {vname}...")
-                        km = self.engine.translate_with_google(
-                            orig,
-                            engine_name=trans_eng,
-                            api_key=key,
-                            model_name=model,
-                            style_name=style,
+                    # 1. Transcribe
+                    self._set_status_threadsafe(f"[{idx}/{total}] Transcribing {vname}...")
+                    if "Offline" in tr_eng:
+                        orig = self.engine.transcribe_video_offline(
+                            vid,
+                            model_option=w_model,
+                            language=w_lang,
+                            model_dir=model_dir,
+                            temp_dir=self.user_data_dir,
                         )
-                        Clock.schedule_once(lambda *_, t=km: setattr(self.khmer_text, "text", t))
+                    else:
+                        orig = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
+                    Clock.schedule_once(lambda *_, t=orig: setattr(self.orig_text, "text", t))
 
-                        # 3. Render
-                        self._set_status_threadsafe(f"{ptag} Rendering {vname}...")
-                        res = self.engine.render_dub(
-                            video_path=part_vid,
-                            khmer_text=km,
-                            out_dir=part_out_dir,
-                            voice_mode=voice_mode,
-                            burn_subtitles=burn,
-                            smart_rate_mode=smart_rate_mode,
-                            temp_dir=temp_dir,
-                        )
-                        if is_split:
-                            if res.get("video"):
-                                part_mp4s.append(res["video"])
-                        else:
-                            if res.get("video"):
-                                rendered_mp4s.append(res["video"])
-                            exported_all.extend(_export_to_public_downloads(
-                                [res.get("video"), res.get("audio"), res.get("srt")],
-                                log_cb=self._append_log_threadsafe,
-                            ))
+                    # 2. Translate
+                    self._set_status_threadsafe(f"[{idx}/{total}] Translating {vname}...")
+                    km = self.engine.translate_with_google(
+                        orig,
+                        engine_name=trans_eng,
+                        api_key=key,
+                        model_name=model,
+                        style_name=style,
+                    )
+                    Clock.schedule_once(lambda *_, t=km: setattr(self.khmer_text, "text", t))
 
-                    if is_split and part_mp4s:
-                        self._set_status_threadsafe(f"[{idx}/{total}] Merging {len(part_mp4s)} parts for {vname}...")
-                        joined_path = os.path.join(out_dir, f"{vstem}_khmer.mp4")
-                        self.engine.merge_videos(part_mp4s, joined_path)
-                        rendered_mp4s.append(joined_path)
-                        exported_all.extend(_export_to_public_downloads(
-                            [joined_path],
-                            log_cb=self._append_log_threadsafe,
-                        ))
+                    # 3. Render
+                    self._set_status_threadsafe(f"[{idx}/{total}] Rendering {vname}...")
+                    res = self.engine.render_dub(
+                        video_path=vid,
+                        khmer_text=km,
+                        out_dir=out_dir,
+                        voice_mode=voice_mode,
+                        burn_subtitles=burn,
+                    )
+                    if res.get("video"):
+                        rendered_mp4s.append(res["video"])
+                    exported_all.extend(_export_to_public_downloads(
+                        [res.get("video"), res.get("audio"), res.get("srt")],
+                        log_cb=self._append_log_threadsafe,
+                    ))
 
                 merged_path = None
                 if merge_all and len(rendered_mp4s) >= 2:
@@ -1016,7 +865,6 @@ class KhmerDubApp(App):
                 self._set_status_threadsafe("Auto Batch failed.")
                 self._show_popup("Auto Batch Error", err)
             finally:
-                _clean_temp_dir(temp_dir, log_cb=self._append_log_threadsafe)
                 self._set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
