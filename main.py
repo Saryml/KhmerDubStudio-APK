@@ -68,12 +68,16 @@ def _request_android_permissions():
             pass
 
 
-def _default_output_dir(fallback_dir=None):
+def _app_writable_output_dir(fallback_dir=None):
+    """Return app-owned external dir (always writable on Android 11+ Scoped Storage without overwrite errors)."""
     candidates = []
     if platform == "android":
         try:
-            from android.storage import primary_external_storage_path
-            candidates.append(os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio"))
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+            if ext_dir is not None:
+                candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), "outputs"))
         except Exception:
             pass
     if fallback_dir:
@@ -82,14 +86,50 @@ def _default_output_dir(fallback_dir=None):
     for out in candidates:
         try:
             os.makedirs(out, exist_ok=True)
-            test_f = os.path.join(out, ".write_test")
-            with open(test_f, "w") as f:
-                f.write("ok")
-            os.remove(test_f)
             return out
         except Exception:
             continue
-    return fallback_dir or "." 
+    return fallback_dir or "."
+
+
+def _export_to_public_downloads(file_paths, log_cb=None):
+    """Best-effort copy of rendered files to /sdcard/Download/KhmerDubStudio with unique names if locked."""
+    if platform != "android":
+        return []
+    import shutil
+    import time
+    saved = []
+    try:
+        from android.storage import primary_external_storage_path
+        pub_dir = os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio")
+        os.makedirs(pub_dir, exist_ok=True)
+    except Exception as e:
+        if log_cb:
+            log_cb(f"Note: Could not access Download folder ({e}); files remain in app folder.")
+        return []
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    for src in file_paths:
+        if not src or not os.path.isfile(src):
+            continue
+        name = os.path.basename(src)
+        stem, ext = os.path.splitext(name)
+        dst = os.path.join(pub_dir, name)
+        try:
+            shutil.copy2(src, dst)
+            saved.append(dst)
+        except PermissionError:
+            # Scoped Storage blocks overwriting files owned by a previous install -> use unique timestamped filename
+            try:
+                dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
+                shutil.copy2(src, dst2)
+                saved.append(dst2)
+            except Exception as e2:
+                if log_cb:
+                    log_cb(f"Note: Could not copy {name} to Download ({e2}).")
+        except Exception as e:
+            if log_cb:
+                log_cb(f"Note: Could not copy {name} to Download ({e}).")
+    return saved
 
 
 class KhmerDubApp(App):
@@ -502,7 +542,7 @@ class KhmerDubApp(App):
             km_script = self.khmer_text.text.strip()
             voice_mode = self.voice_spinner.text
             burn = bool(self.burn_sub_cb.active)
-            out_dir = _default_output_dir(fallback_dir=self.user_data_dir)
+            out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
             self._save_config()
             self.engine.reset_cancel()
             self._set_busy(True)
@@ -524,12 +564,17 @@ class KhmerDubApp(App):
                     voice_mode=voice_mode,
                     burn_subtitles=burn,
                 )
+                exported = _export_to_public_downloads(
+                    [res.get("video"), res.get("audio"), res.get("srt")],
+                    log_cb=self._append_log_threadsafe,
+                )
+                dl_note = ("\nCopied to Download/KhmerDubStudio:\n" + "\n".join(os.path.basename(p) for p in exported)) if exported else ""
                 if res.get("video"):
-                    msg = f"Saved video: {res['video']}"
+                    msg = f"Saved video: {res['video']}{dl_note}"
                     self._set_status_threadsafe(f"Done! {os.path.basename(res['video'])}")
                     self._show_popup("Render Done", msg)
                 elif res.get("audio"):
-                    msg = f"Saved audio: {res['audio']}\nSaved SRT: {res.get('srt', '')}"
+                    msg = f"Saved audio: {res['audio']}\nSaved SRT: {res.get('srt', '')}{dl_note}"
                     self._set_status_threadsafe(f"Done! {os.path.basename(res['audio'])}")
                     self._show_popup("Render Done (Audio)", msg)
                 else:
