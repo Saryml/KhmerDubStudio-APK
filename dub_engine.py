@@ -608,8 +608,16 @@ class KhmerDubEngine:
                         break
 
                     raise RuntimeError(last_err)
+                except (TimeoutError, urllib.error.URLError, OSError) as net_err:
+                    last_err = f"Network/Timeout ({cur_model}): {type(net_err).__name__}: {net_err}"
+                    self._log(f"{last_err}; retrying...")
+                    if attempt == 0:
+                        self._status(f"Network timeout — retrying {cur_model}...")
+                        time.sleep(3.0)
+                        continue
+                    break
 
-        raise RuntimeError(last_err or "All Gemini models failed (404/429). Check API key or switch to Google Translate (Free).")
+        raise RuntimeError(last_err or "All Gemini models failed (404/429/timeout). Check internet or API key.")
 
     def _upload_gemini_file(self, api_key, file_path, mime_type):
         clean_key = (api_key or "").strip()
@@ -946,8 +954,15 @@ class KhmerDubEngine:
                             continue
                         break
                     raise
+                except (TimeoutError, urllib.error.URLError, OSError) as net_err:
+                    last_err = net_err
+                    if attempt == 0:
+                        self._log(f"Google Translate ({client}) timeout/network error; retrying in 2s...")
+                        time.sleep(2.0)
+                        continue
+                    break
 
-        self._log("Google Translate rate-limited (429); trying MyMemory fallback...")
+        self._log("Google Translate rate-limited/timeout; trying MyMemory fallback...")
         out = []
         for ln in text.split("\n"):
             self._check_cancel()

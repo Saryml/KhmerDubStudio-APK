@@ -58,6 +58,53 @@ LabelBase.register(
 Window.clearcolor = get_color_from_hex("#090d16")
 
 
+
+_wake_lock_ref = None
+
+
+def _set_keep_alive(enabled, log_cb=None):
+    """Keep screen on & CPU awake on Android while Auto Run / Render is active."""
+    global _wake_lock_ref
+    if platform != "android":
+        return
+    try:
+        from android.runnable import run_on_ui_thread
+        from jnius import autoclass
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
+        Context = autoclass("android.content.Context")
+        PowerManager = autoclass("android.os.PowerManager")
+        activity = PythonActivity.mActivity
+
+        @run_on_ui_thread
+        def _toggle_screen():
+            try:
+                win = activity.getWindow()
+                if enabled:
+                    win.addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else:
+                    win.clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+            except Exception:
+                pass
+
+        _toggle_screen()
+
+        if enabled:
+            if _wake_lock_ref is None:
+                pm = activity.getSystemService(Context.POWER_SERVICE)
+                _wake_lock_ref = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KhmerDubStudio::KeepAlive")
+                _wake_lock_ref.setReferenceCounted(False)
+            if not _wake_lock_ref.isHeld():
+                _wake_lock_ref.acquire(6 * 60 * 60 * 1000)  # up to 6 hours safety cap
+        else:
+            if _wake_lock_ref is not None and _wake_lock_ref.isHeld():
+                _wake_lock_ref.release()
+    except Exception as e:
+        if log_cb:
+            log_cb(f"Keep-alive note: {e}")
+
+
 def _request_android_permissions():
     if platform == "android":
         try:
@@ -171,22 +218,24 @@ def _export_to_public_downloads(file_paths, log_cb=None):
             continue
         name = os.path.basename(src)
         stem, ext = os.path.splitext(name)
-        dst = os.path.join(pub_dir, name)
-        try:
-            shutil.copy2(src, dst)
-            saved.append(dst)
-        except PermissionError:
-            # Scoped Storage blocks overwriting files owned by a previous install -> use unique timestamped filename
+        # A file left by an earlier install cannot be overwritten (Errno 17 or 13),
+        # and may be invisible to os.path.exists, so just try the next name.
+        names = [name, f"{stem}_{stamp}{ext}"]
+        names += [f"{stem}_{stamp}_{n}{ext}" for n in range(2, 6)]
+        error = None
+        for candidate in names:
+            dst = os.path.join(pub_dir, candidate)
             try:
-                dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
-                shutil.copy2(src, dst2)
-                saved.append(dst2)
-            except Exception as e2:
+                shutil.copyfile(src, dst)
+                saved.append(dst)
                 if log_cb:
-                    log_cb(f"Note: Could not copy {name} to Download ({e2}).")
-        except Exception as e:
+                    log_cb(f"Saved to Download/KhmerDubStudio/{candidate}")
+                break
+            except OSError as e:
+                error = e
+        else:
             if log_cb:
-                log_cb(f"Note: Could not copy {name} to Download ({e}).")
+                log_cb(f"Note: Could not copy {name} to Download ({error}).")
     return saved
 
 
@@ -620,6 +669,7 @@ class KhmerDubApp(App):
     def _set_busy(self, busy):
         def _apply(*_):
             self.is_busy = busy
+            _set_keep_alive(busy, log_cb=self._append_log_threadsafe)
             self.btn_transcribe.disabled = busy
             self.btn_translate.disabled = busy
             self.btn_render.disabled = busy
