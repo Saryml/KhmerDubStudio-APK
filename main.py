@@ -18,6 +18,7 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.text import LabelBase
 from kivy.core.window import Window
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
@@ -38,6 +39,14 @@ from dub_engine import (
     TRANSLATION_ENGINES,
     TRANSLATION_STYLES,
     VOICE_MODES,
+)
+
+# Replace Kivy's default font, which has no Khmer characters
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LabelBase.register(
+    name="Roboto",
+    fn_regular=os.path.join(_APP_DIR, "NotoSansKhmer-Regular.ttf"),
+    fn_bold=os.path.join(_APP_DIR, "NotoSansKhmer-Bold.ttf"),
 )
 
 Window.clearcolor = get_color_from_hex("#090d16")

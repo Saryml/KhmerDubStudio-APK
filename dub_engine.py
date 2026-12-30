@@ -707,9 +707,10 @@ class KhmerDubEngine:
             self._status("Merging dubbed audio into video...")
             if burn_subtitles:
                 esc_srt = srt_path.replace("\\", "/").replace(":", "\\:")
+                fonts_dir = os.path.dirname(os.path.abspath(__file__))
                 cmd_v = [
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
-                    "-vf", f"subtitles='{esc_srt}':force_style='FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
+                    "-vf", f"subtitles='{esc_srt}':fontsdir='{fonts_dir}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "copy", "-shortest", "-movflags", "+faststart",
