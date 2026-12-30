@@ -17,7 +17,7 @@ android.permissions = INTERNET,ACCESS_NETWORK_STATE,READ_EXTERNAL_STORAGE,WRITE_
 android.api = 34
 android.minapi = 24
 android.ndk = 27d
-android.archs = arm64-v8a
+android.archs = arm64-v8a, armeabi-v7a
 android.sdk_path = /usr/local/lib/android/sdk
 android.ndk_path = /usr/local/lib/android/sdk/ndk/27.3.13750724
 android.skip_update = True
@@ -32,6 +32,7 @@ p4a.local_recipes = ./p4a_recipes
 
 # Bundle prebuilt FFmpeg as a native .so so Android 10+ allows executing it (no Termux needed)
 android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
+android.add_libs_armeabi_v7a = libs/armeabi-v7a/*.so
 android.extract_native_libs = True
 
 [buildozer]
