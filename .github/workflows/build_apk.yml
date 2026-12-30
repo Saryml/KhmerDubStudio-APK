@@ -75,28 +75,34 @@ jobs:
           sudo ln -sf /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager /usr/local/lib/android/sdk/tools/bin/sdkmanager
           ls -la /usr/local/lib/android/sdk/tools/bin/sdkmanager
 
-      - name: Patch p4a to skip Android wheel for charset-normalizer
+      - name: Ensure python-for-android is present and patch charset-normalizer wheel install
         run: |
+          P4A_DIR=".buildozer/android/platform/python-for-android"
+          if [ ! -f "$P4A_DIR/pythonforandroid/build.py" ]; then
+            mkdir -p ".buildozer/android/platform"
+            rm -rf "$P4A_DIR"
+            git clone --depth 1 https://github.com/kivy/python-for-android.git "$P4A_DIR"
+          fi
           python3 - << 'EOF'
           from pathlib import Path
+          import sys
 
-          patched = 0
-          for p in Path('.buildozer').rglob('pythonforandroid/build.py'):
-              text = p.read_text()
-              if "charset_normalizer_patched" in text or "run_pymodules_install" not in text:
-                  continue
-              needle = "venv/bin/pip install -v --target"
-              if needle in text:
-                  filter_cmd = (
-                      "grep -viE 'charset[-_]normalizer.*android_.*\\.whl' requirements.txt "
-                      "> requirements.tmp && mv requirements.tmp requirements.txt; "
-                  )
-                  text = text.replace(needle, filter_cmd + needle, 1)
-                  p.write_text(text + "\n# charset_normalizer_patched\n")
-                  print(f"Patched: {p}")
-                  patched += 1
-          if patched == 0:
-              print("No cached build.py found yet (will apply once p4a is cached).")
+          p = Path('.buildozer/android/platform/python-for-android/pythonforandroid/build.py')
+          text = p.read_text()
+          if "charset_normalizer_patched" in text:
+              print("Already patched:", p)
+              sys.exit(0)
+          needle = "venv/bin/pip install -v --target"
+          if needle not in text:
+              print("ERROR: Could not find pip install command in build.py")
+              sys.exit(1)
+          filter_cmd = (
+              "grep -viE 'charset[-_]normalizer.*android_.*\\.whl' requirements.txt "
+              "> requirements.tmp && mv requirements.tmp requirements.txt; "
+          )
+          text = text.replace(needle, filter_cmd + needle, 1)
+          p.write_text(text + "\n# charset_normalizer_patched\n")
+          print("Patched:", p)
           EOF
 
       - name: Build Debug APK
