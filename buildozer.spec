@@ -1,0 +1,26 @@
+[app]
+
+title = KhmerDub Studio Mobile
+package.name = khmerdubstudio
+package.domain = com.khmerdub
+
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas,json,ttf
+version = 1.0.0
+
+requirements = python3,kivy,requests,urllib3,certifi,charset-normalizer,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,pyjnius
+
+orientation = portrait
+fullscreen = 0
+
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO
+android.api = 34
+android.minapi = 24
+android.ndk = 25b
+android.archs = arm64-v8a,armeabi-v7a
+android.accept_sdk_license = True
+android.allow_backup = True
+
+[buildozer]
+log_level = 2
+warn_on_root = 1

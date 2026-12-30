@@ -1,0 +1,473 @@
+"""
+KhmerDub Studio Mobile (Kivy Android APK)
+Core Workflow:
+  1. Select Video
+  2. Transcribe (Google Gemini API)
+  3. Translate with Google (Gemini AI or Free Google Translate)
+  4. Render (Edge-TTS Piseth/Sreymom + FFmpeg Merge + SRT)
+"""
+
+import json
+import os
+import threading
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.metrics import dp
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
+from kivy.uix.filechooser import FileChooserListView
+from kivy.uix.label import Label
+from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
+from kivy.uix.textinput import TextInput
+from kivy.utils import get_color_from_hex, platform
+
+from dub_engine import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_MODELS,
+    KhmerDubEngine,
+    TRANSLATION_ENGINES,
+    TRANSLATION_STYLES,
+    VOICE_MODES,
+)
+
+Window.clearcolor = get_color_from_hex("#090d16")
+
+
+def _request_android_permissions():
+    if platform == "android":
+        try:
+            from android.permissions import Permission, request_permissions
+            request_permissions([
+                Permission.INTERNET,
+                Permission.READ_EXTERNAL_STORAGE,
+                Permission.WRITE_EXTERNAL_STORAGE,
+                "android.permission.READ_MEDIA_VIDEO",
+                "android.permission.READ_MEDIA_AUDIO",
+            ])
+        except Exception:
+            pass
+
+
+def _default_output_dir():
+    if platform == "android":
+        try:
+            from android.storage import primary_external_storage_path
+            out = os.path.join(primary_external_storage_path(), "Movies", "KhmerDubStudio")
+            os.makedirs(out, exist_ok=True)
+            return out
+        except Exception:
+            pass
+    out = os.path.join(os.path.expanduser("~"), "KhmerDubStudio_Outputs")
+    os.makedirs(out, exist_ok=True)
+    return out
+
+
+class KhmerDubApp(App):
+    title = "KhmerDub Studio Mobile"
+
+    def build(self):
+        _request_android_permissions()
+        self.engine = KhmerDubEngine(
+            log_cb=self._append_log_threadsafe,
+            status_cb=self._set_status_threadsafe,
+        )
+        self.is_busy = False
+        self.video_path = ""
+        self.config_file = os.path.join(self.user_data_dir, "khmer_dub_config.json")
+        saved = self._load_config()
+
+        root = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+
+        # Header
+        header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        header.add_widget(Label(
+            text="[b]KhmerDub Studio Mobile[/b]",
+            markup=True,
+            font_size="18sp",
+            color=get_color_from_hex("#f8fafc"),
+            halign="left",
+            valign="middle",
+        ))
+        root.add_widget(header)
+
+        # Scrollable main form
+        scroll = ScrollView(do_scroll_x=False)
+        body = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=(0, dp(2)))
+        body.bind(minimum_height=body.setter("height"))
+        scroll.add_widget(body)
+        root.add_widget(scroll)
+
+        # 1. Video picker card
+        body.add_widget(self._section_label("1. Video File (.mp4 / .mov / .mkv)"))
+        vid_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        self.video_input = TextInput(
+            text="",
+            hint_text="Tap Browse to select video...",
+            multiline=False,
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#f8fafc"),
+            cursor_color=get_color_from_hex("#38bdf8"),
+        )
+        btn_browse = Button(
+            text="Browse",
+            size_hint_x=None,
+            width=dp(90),
+            background_color=get_color_from_hex("#10b981"),
+            color=(1, 1, 1, 1),
+            bold=True,
+        )
+        btn_browse.bind(on_release=self._open_file_picker)
+        vid_row.add_widget(self.video_input)
+        vid_row.add_widget(btn_browse)
+        body.add_widget(vid_row)
+
+        # 2. Google Gemini API Key & Model
+        body.add_widget(self._section_label("2. Google Gemini API Key & Model"))
+        self.api_key_input = TextInput(
+            text=saved.get("api_key", ""),
+            hint_text="AIza... (Required for Transcribe & Gemini Translate)",
+            multiline=False,
+            password=True,
+            size_hint_y=None,
+            height=dp(42),
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#f8fafc"),
+        )
+        body.add_widget(self.api_key_input)
+
+        model_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        self.model_spinner = Spinner(
+            text=saved.get("model", DEFAULT_GEMINI_MODEL),
+            values=GEMINI_MODELS,
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        btn_save_cfg = Button(
+            text="Save Key",
+            size_hint_x=None,
+            width=dp(95),
+            background_color=get_color_from_hex("#0284c7"),
+            bold=True,
+        )
+        btn_save_cfg.bind(on_release=lambda *_: self._save_config())
+        model_row.add_widget(self.model_spinner)
+        model_row.add_widget(btn_save_cfg)
+        body.add_widget(model_row)
+
+        # 3. Translation & Voice options
+        body.add_widget(self._section_label("3. Translate & Voice Options"))
+        self.engine_spinner = Spinner(
+            text=saved.get("engine", TRANSLATION_ENGINES[0]),
+            values=TRANSLATION_ENGINES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.engine_spinner)
+
+        self.style_spinner = Spinner(
+            text=saved.get("style", TRANSLATION_STYLES[0]),
+            values=TRANSLATION_STYLES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.style_spinner)
+
+        self.voice_spinner = Spinner(
+            text=saved.get("voice_mode", VOICE_MODES[0]),
+            values=VOICE_MODES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.voice_spinner)
+
+        burn_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
+        self.burn_sub_cb = CheckBox(active=False, size_hint_x=None, width=dp(36))
+        burn_row.add_widget(self.burn_sub_cb)
+        burn_row.add_widget(Label(
+            text="Burn Khmer Subtitles (slower than audio merge)",
+            font_size="12sp",
+            color=get_color_from_hex("#cbd5e1"),
+            halign="left",
+        ))
+        body.add_widget(burn_row)
+
+        # 4. Pipeline action buttons
+        act_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        self.btn_transcribe = Button(
+            text="1. Transcribe",
+            background_color=get_color_from_hex("#f59e0b"),
+            color=(0.05, 0.08, 0.14, 1),
+            bold=True,
+        )
+        self.btn_translate = Button(
+            text="2. Translate",
+            background_color=get_color_from_hex("#3b82f6"),
+            bold=True,
+        )
+        self.btn_render = Button(
+            text="3. Render",
+            background_color=get_color_from_hex("#7c3aed"),
+            bold=True,
+        )
+        self.btn_stop = Button(
+            text="Stop",
+            size_hint_x=None,
+            width=dp(68),
+            background_color=get_color_from_hex("#b91c1c"),
+            bold=True,
+            disabled=True,
+        )
+        self.btn_transcribe.bind(on_release=self._start_transcribe)
+        self.btn_translate.bind(on_release=self._start_translate)
+        self.btn_render.bind(on_release=self._start_render)
+        self.btn_stop.bind(on_release=self._stop_job)
+
+        act_row.add_widget(self.btn_transcribe)
+        act_row.add_widget(self.btn_translate)
+        act_row.add_widget(self.btn_render)
+        act_row.add_widget(self.btn_stop)
+        body.add_widget(act_row)
+
+        # 5. Scripts
+        body.add_widget(self._section_label("Original Script ([start - end] [M/F] text)"))
+        self.orig_text = TextInput(
+            text="",
+            hint_text="Transcribed script appears here...",
+            multiline=True,
+            size_hint_y=None,
+            height=dp(150),
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#e2e8f0"),
+        )
+        body.add_widget(self.orig_text)
+
+        body.add_widget(self._section_label("Khmer Script (Dubbed Translation)"))
+        self.khmer_text = TextInput(
+            text="",
+            hint_text="Translated Khmer script appears here...",
+            multiline=True,
+            size_hint_y=None,
+            height=dp(150),
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#fef08a"),
+        )
+        body.add_widget(self.khmer_text)
+
+        # 6. Status & Log
+        self.status_label = Label(
+            text="Ready.",
+            size_hint_y=None,
+            height=dp(26),
+            font_size="12sp",
+            color=get_color_from_hex("#38bdf8"),
+            halign="left",
+        )
+        root.add_widget(self.status_label)
+
+        self.log_box = TextInput(
+            text="",
+            readonly=True,
+            multiline=True,
+            size_hint_y=None,
+            height=dp(96),
+            font_size="11sp",
+            background_color=get_color_from_hex("#0f172a"),
+            foreground_color=get_color_from_hex("#94a3b8"),
+        )
+        root.add_widget(self.log_box)
+
+        return root
+
+    def _section_label(self, text):
+        return Label(
+            text=f"[b]{text}[/b]",
+            markup=True,
+            size_hint_y=None,
+            height=dp(22),
+            font_size="12sp",
+            color=get_color_from_hex("#cbd5e1"),
+            halign="left",
+            text_size=(Window.width - dp(24), None),
+        )
+
+    def _load_config(self):
+        if os.path.exists(self.config_file):
+            try:
+                with open(self.config_file, "r", encoding="utf-8") as f:
+                    return json.load(f) or {}
+            except Exception:
+                pass
+        return {}
+
+    def _save_config(self):
+        data = {
+            "api_key": self.api_key_input.text.strip(),
+            "model": self.model_spinner.text,
+            "engine": self.engine_spinner.text,
+            "style": self.style_spinner.text,
+            "voice_mode": self.voice_spinner.text,
+        }
+        try:
+            os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
+            with open(self.config_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._set_status_threadsafe("Settings saved.")
+            self._append_log_threadsafe("Saved API key and preferences.")
+        except Exception as e:
+            self._append_log_threadsafe(f"Failed to save config: {e}")
+
+    def _open_file_picker(self, *_):
+        start_dir = "/sdcard/Download" if platform == "android" and os.path.isdir("/sdcard/Download") else os.path.expanduser("~")
+        box = BoxLayout(orientation="vertical", spacing=dp(6))
+        chooser = FileChooserListView(path=start_dir, filters=["*.mp4", "*.mov", "*.mkv", "*.MP4", "*.MOV", "*.MKV"])
+        box.add_widget(chooser)
+
+        btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        btn_ok = Button(text="Select", background_color=get_color_from_hex("#10b981"), bold=True)
+        btn_cancel = Button(text="Cancel", background_color=get_color_from_hex("#475569"))
+        btn_row.add_widget(btn_ok)
+        btn_row.add_widget(btn_cancel)
+        box.add_widget(btn_row)
+
+        popup = Popup(title="Select Video", content=box, size_hint=(0.95, 0.85))
+
+        def _pick(*_):
+            if chooser.selection:
+                self.video_path = chooser.selection[0]
+                self.video_input.text = self.video_path
+                self._append_log_threadsafe(f"Selected: {self.video_path}")
+            popup.dismiss()
+
+        btn_ok.bind(on_release=_pick)
+        btn_cancel.bind(on_release=popup.dismiss)
+        popup.open()
+
+    def _set_busy(self, busy):
+        def _apply(*_):
+            self.is_busy = busy
+            self.btn_transcribe.disabled = busy
+            self.btn_translate.disabled = busy
+            self.btn_render.disabled = busy
+            self.btn_stop.disabled = not busy
+        Clock.schedule_once(_apply)
+
+    def _set_status_threadsafe(self, msg):
+        Clock.schedule_once(lambda *_: setattr(self.status_label, "text", str(msg)))
+
+    def _append_log_threadsafe(self, msg):
+        def _add(*_):
+            self.log_box.text = (self.log_box.text + f"{msg}\n")[-4000:]
+            self.log_box.cursor = (len(self.log_box.text), 0)
+        Clock.schedule_once(_add)
+
+    def _stop_job(self, *_):
+        self.engine.cancel()
+        self._set_status_threadsafe("Stopping...")
+
+    def _start_transcribe(self, *_):
+        if self.is_busy:
+            return
+        vid = self.video_input.text.strip()
+        key = self.api_key_input.text.strip()
+        model = self.model_spinner.text
+        self._save_config()
+        self.engine.reset_cancel()
+        self._set_busy(True)
+
+        def _worker():
+            try:
+                out = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
+                Clock.schedule_once(lambda *_: setattr(self.orig_text, "text", out))
+                self._set_status_threadsafe("Transcribe complete! Tap '2. Translate'.")
+            except InterruptedError:
+                self._set_status_threadsafe("Cancelled.")
+            except Exception as e:
+                self._append_log_threadsafe(f"ERROR Transcribe: {e}")
+                self._set_status_threadsafe("Transcribe failed.")
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_translate(self, *_):
+        if self.is_busy:
+            return
+        src = self.orig_text.text.strip()
+        eng = self.engine_spinner.text
+        key = self.api_key_input.text.strip()
+        model = self.model_spinner.text
+        style = self.style_spinner.text
+        self._save_config()
+        self.engine.reset_cancel()
+        self._set_busy(True)
+
+        def _worker():
+            try:
+                out = self.engine.translate_with_google(
+                    src,
+                    engine_name=eng,
+                    api_key=key,
+                    model_name=model,
+                    style_name=style,
+                )
+                Clock.schedule_once(lambda *_: setattr(self.khmer_text, "text", out))
+                self._set_status_threadsafe("Translate complete! Tap '3. Render'.")
+            except InterruptedError:
+                self._set_status_threadsafe("Cancelled.")
+            except Exception as e:
+                self._append_log_threadsafe(f"ERROR Translate: {e}")
+                self._set_status_threadsafe("Translate failed.")
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_render(self, *_):
+        if self.is_busy:
+            return
+        vid = self.video_input.text.strip()
+        km_script = self.khmer_text.text.strip()
+        voice_mode = self.voice_spinner.text
+        burn = bool(self.burn_sub_cb.active)
+        out_dir = _default_output_dir()
+        self._save_config()
+        self.engine.reset_cancel()
+        self._set_busy(True)
+
+        def _worker():
+            try:
+                res = self.engine.render_dub(
+                    video_path=vid,
+                    khmer_text=km_script,
+                    out_dir=out_dir,
+                    voice_mode=voice_mode,
+                    burn_subtitles=burn,
+                )
+                if res.get("video"):
+                    self._set_status_threadsafe(f"Done! Saved: {os.path.basename(res['video'])}")
+                else:
+                    self._set_status_threadsafe("TTS/SRT saved (install FFmpeg for MP4 merge).")
+            except InterruptedError:
+                self._set_status_threadsafe("Cancelled.")
+            except Exception as e:
+                self._append_log_threadsafe(f"ERROR Render: {e}")
+                self._set_status_threadsafe("Render failed.")
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    KhmerDubApp().run()
