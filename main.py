@@ -62,7 +62,7 @@ def _default_output_dir():
     if platform == "android":
         try:
             from android.storage import primary_external_storage_path
-            out = os.path.join(primary_external_storage_path(), "Movies", "KhmerDubStudio")
+            out = os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio")
             os.makedirs(out, exist_ok=True)
             return out
         except Exception:
