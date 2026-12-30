@@ -199,7 +199,23 @@ VOICE_MODES = [
     "Auto [M]/[F] (Piseth & Sreymom)",
     "Piseth Only (Male)",
     "Sreymom Only (Female)",
+    "Bora (Young Male)",
+    "Dara (Old Male)",
+    "Bopha (Young Female)",
 ]
+
+# Character voices from the desktop studio: Edge pitch/rate changes + FFmpeg tone filters
+PERSONA_PROSODY = {  # name: (pitch Hz, rate %)
+    "bora": (8, 5), "dara": (-10, -4), "bopha": (10, 3),
+    "young_female": (16, 4), "old_female": (-12, -6),
+}
+PERSONA_FILTERS = {
+    "bora": "asetrate=24000*1.045,aresample=24000,atempo=0.9569,equalizer=f=2400:t=q:w=1.2:g=3",
+    "dara": "asetrate=24000*0.955,aresample=24000,atempo=1.0471,equalizer=f=180:t=q:w=1.0:g=4",
+    "bopha": "asetrate=24000*1.055,aresample=24000,atempo=0.9479,equalizer=f=3200:t=q:w=1.2:g=3",
+}
+TAG_PERSONA = {"[BORA]": "bora", "[YM]": "bora", "[DARA]": "dara", "[OM]": "dara",
+               "[BOPHA]": "bopha", "[YF]": "young_female", "[OF]": "old_female"}
 
 TIMED_LINE_RE = re.compile(r"^\[([^\[\]-]+)\s*-\s*([^\[\]]+)\]\s*(.+)$")
 SPEAKER_TAG_RE = re.compile(
@@ -1105,9 +1121,29 @@ class KhmerDubEngine:
             return MALE_VOICE_ID, clean
         if "Sreymom Only" in voice_mode:
             return FEMALE_VOICE_ID, clean
+        if voice_mode.startswith(("Bora", "Dara")):
+            return MALE_VOICE_ID, clean
+        if voice_mode.startswith("Bopha"):
+            return FEMALE_VOICE_ID, clean
         if tag in ("[F]", "[YF]", "[OF]", "[BOPHA]"):
             return FEMALE_VOICE_ID, clean
         return MALE_VOICE_ID, clean
+
+    def _apply_persona_filter(self, mp3_path, persona):
+        ffmpeg, af = find_ffmpeg(), PERSONA_FILTERS.get(persona)
+        if not ffmpeg or not af:
+            return
+        tmp = mp3_path + ".timbre.mp3"
+        try:
+            res = subprocess.run(
+                [ffmpeg, "-y", "-i", mp3_path, "-af", af, "-ar", "24000", "-ac", "1", tmp],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=_bundled_env())
+            if res.returncode == 0 and os.path.getsize(tmp) > 200:
+                os.replace(tmp, mp3_path)
+            else:
+                self._log(f"Voice filter '{persona}' not applied.")
+        except (OSError, subprocess.SubprocessError) as e:
+            self._log(f"Voice filter '{persona}' not applied: {e}")
 
     def _synth_google_tts(self, text, out_mp3):
         """Backup Khmer voice (single voice) over plain HTTPS, used when Edge-TTS fails."""
@@ -1293,6 +1329,7 @@ class KhmerDubEngine:
         asyncio.set_event_loop(loop)
         try:
             pending = []
+            personas = {}
             for idx, (s_sec, e_sec, body) in enumerate(entries, start=1):
                 self._check_cancel()
                 voice, clean_txt = self._pick_voice(body, voice_mode, idx - 1)
@@ -1302,6 +1339,19 @@ class KhmerDubEngine:
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
                 is_f = (voice == FEMALE_VOICE_ID)
                 tts_rate, tts_pitch, _ = _compute_smart_tts_rate(clean_txt, max(0.30, e_sec - s_sec), smart_rate_mode, is_female=is_f)
+
+                tag = (strip_speaker_tag(body)[0] or "").upper()
+                persona = TAG_PERSONA.get(tag)
+                for name in ("Bora", "Dara", "Bopha"):
+                    if voice_mode.startswith(name):
+                        persona = name.lower()
+                if "Only" in voice_mode:
+                    persona = None
+                if persona:
+                    hz, pct = PERSONA_PROSODY[persona]
+                    tts_rate = f"{int(tts_rate.rstrip('%')) + pct:+d}%"
+                    tts_pitch = f"{int(tts_pitch[:-2]) + hz:+d}Hz"
+                    personas[idx] = persona
 
                 pending.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch))
 
@@ -1321,6 +1371,7 @@ class KhmerDubEngine:
                     try:
                         loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch, timeout=min(90.0, 30.0 + 15.0 * round_no)))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
+                            self._apply_persona_filter(mp3_p, personas.get(idx))
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
                             continue
                         err = RuntimeError("Empty audio file")
