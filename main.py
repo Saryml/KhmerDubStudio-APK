@@ -48,11 +48,13 @@ from dub_engine import (
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _KHMER_REG = os.path.join(_APP_DIR, "NotoSansKhmer-Regular.ttf")
 _KHMER_BOLD = os.path.join(_APP_DIR, "NotoSansKhmer-Bold.ttf")
-LabelBase.register(
-    name="Roboto",
-    fn_regular=_KHMER_REG,
-    fn_bold=_KHMER_BOLD,
-)
+if os.path.isfile(_KHMER_REG) and os.path.isfile(_KHMER_BOLD):
+    LabelBase.register(
+        name="Roboto",
+        fn_regular=_KHMER_REG,
+        fn_bold=_KHMER_BOLD,
+    )
+
 
 def _find_china_font():
     for fname in (
@@ -74,6 +76,7 @@ def _find_china_font():
         if os.path.isfile(sys_p):
             return sys_p
     return None
+
 
 CHINA_FONT_PATH = _find_china_font()
 if CHINA_FONT_PATH:
@@ -108,59 +111,84 @@ class AndroidKeepAlive:
     def __init__(self):
         self._wake_lock = None
 
-    def acquire(self):
+    def _activity(self):
         if platform != "android":
+            return None
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = getattr(PythonActivity, "mActivity", None)
+            if activity is None:
+                return None
+            if activity.isFinishing() or activity.isDestroyed():
+                return None
+            return activity
+        except Exception:
+            return None
+
+    def acquire(self):
+        activity = self._activity()
+        if activity is None:
             return
         try:
             from jnius import autoclass
             from android.runnable import run_on_ui_thread
 
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Context = autoclass("android.content.Context")
             PowerManager = autoclass("android.os.PowerManager")
             LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
 
-            activity = PythonActivity.mActivity
-
-            # 1. Partial WakeLock (keeps CPU running if user presses power button)
             if self._wake_lock is None:
                 pm = activity.getSystemService(Context.POWER_SERVICE)
-                self._wake_lock = pm.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "KhmerDubStudio::KeepAliveLock",
-                )
-            if not self._wake_lock.isHeld():
+                if pm is not None:
+                    self._wake_lock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "KhmerDubStudio::KeepAliveLock",
+                    )
+                    self._wake_lock.setReferenceCounted(False)
+            if self._wake_lock is not None and not self._wake_lock.isHeld():
                 self._wake_lock.acquire()
 
-            # 2. Keep screen on while busy
             @run_on_ui_thread
             def _set_flag():
-                activity.getWindow().addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+                act = self._activity()
+                if act is not None:
+                    win = act.getWindow()
+                    if win is not None:
+                        win.addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+
             _set_flag()
         except Exception:
             pass
 
     def release(self):
-        if platform != "android":
+        lock = self._wake_lock
+        self._wake_lock = None
+        if lock is not None:
+            try:
+                if lock.isHeld():
+                    lock.release()
+            except Exception:
+                pass
+
+        activity = self._activity()
+        if activity is None:
             return
         try:
             from jnius import autoclass
             from android.runnable import run_on_ui_thread
 
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
             LayoutParams = autoclass("android.view.WindowManager$LayoutParams")
-            activity = PythonActivity.mActivity
-
-            if self._wake_lock is not None:
-                try:
-                    if self._wake_lock.isHeld():
-                        self._wake_lock.release()
-                except Exception:
-                    pass
 
             @run_on_ui_thread
             def _clear_flag():
-                activity.getWindow().clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+                act = self._activity()
+                if act is not None:
+                    win = act.getWindow()
+                    if win is not None:
+                        win.clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+
             _clear_flag()
         except Exception:
             pass
@@ -173,7 +201,8 @@ def _app_writable_output_dir(fallback_dir=None):
         try:
             from jnius import autoclass
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+            activity = getattr(PythonActivity, "mActivity", None)
+            ext_dir = activity.getExternalFilesDir(None) if activity is not None else None
             if ext_dir is not None:
                 candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), "outputs"))
         except Exception:
@@ -191,12 +220,93 @@ def _app_writable_output_dir(fallback_dir=None):
 
 
 def _export_to_public_downloads(file_paths, log_cb=None):
-    """Best-effort copy of rendered files to /sdcard/Download/KhmerDubStudio with unique names if locked."""
+    """Export finished files on Android 11+ via MediaStore Downloads (fallback to /sdcard/Download)."""
     if platform != "android":
         return []
+    import mimetypes
     import shutil
     import time
+
     saved = []
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+
+    try:
+        from jnius import autoclass
+
+        VERSION = autoclass("android.os.Build$VERSION")
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = getattr(PythonActivity, "mActivity", None)
+        if activity is None:
+            return []
+        resolver = activity.getContentResolver()
+
+        if VERSION.SDK_INT >= 29:
+            MediaStoreDownloads = autoclass("android.provider.MediaStore$Downloads")
+            MediaColumns = autoclass("android.provider.MediaStore$MediaColumns")
+            ContentValues = autoclass("android.content.ContentValues")
+            Environment = autoclass("android.os.Environment")
+
+            for src in file_paths:
+                if not src or not os.path.isfile(src):
+                    continue
+                name = os.path.basename(src)
+                stem, ext = os.path.splitext(name)
+                out_name = name
+                mime = (
+                    "video/mp4" if ext.lower() == ".mp4"
+                    else "audio/mp4" if ext.lower() == ".m4a"
+                    else "application/x-subrip" if ext.lower() == ".srt"
+                    else (mimetypes.guess_type(name)[0] or "application/octet-stream")
+                )
+
+                uri = None
+                try:
+                    values = ContentValues()
+                    values.put(MediaColumns.DISPLAY_NAME, out_name)
+                    values.put(MediaColumns.MIME_TYPE, mime)
+                    values.put(
+                        MediaColumns.RELATIVE_PATH,
+                        f"{Environment.DIRECTORY_DOWNLOADS}/KhmerDubStudio",
+                    )
+                    values.put(MediaColumns.IS_PENDING, 1)
+
+                    uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+                    if uri is None:
+                        out_name = f"{stem}_{stamp}{ext}"
+                        values.put(MediaColumns.DISPLAY_NAME, out_name)
+                        uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
+                    if uri is None:
+                        continue
+
+                    out_stream = resolver.openOutputStream(uri)
+                    if out_stream is None:
+                        continue
+                    with open(src, "rb") as f_in:
+                        while True:
+                            chunk = f_in.read(65536)
+                            if not chunk:
+                                break
+                            out_stream.write(chunk)
+                    out_stream.flush()
+                    out_stream.close()
+
+                    done_values = ContentValues()
+                    done_values.put(MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, done_values, None, None)
+                    saved.append(f"Download/KhmerDubStudio/{out_name}")
+                except Exception as e:
+                    if uri is not None:
+                        try:
+                            resolver.delete(uri, None, None)
+                        except Exception:
+                            pass
+                    if log_cb:
+                        log_cb(f"MediaStore export failed for {name}: {e}")
+            return saved
+    except Exception as e:
+        if log_cb:
+            log_cb(f"MediaStore unavailable ({e}); trying legacy Download path.")
+
     try:
         from android.storage import primary_external_storage_path
         pub_dir = os.path.join(primary_external_storage_path(), "Download", "KhmerDubStudio")
@@ -205,7 +315,7 @@ def _export_to_public_downloads(file_paths, log_cb=None):
         if log_cb:
             log_cb(f"Note: Could not access Download folder ({e}); files remain in app folder.")
         return []
-    stamp = time.strftime("%Y%m%d_%H%M%S")
+
     for src in file_paths:
         if not src or not os.path.isfile(src):
             continue
@@ -215,17 +325,14 @@ def _export_to_public_downloads(file_paths, log_cb=None):
         try:
             shutil.copy2(src, dst)
             saved.append(dst)
-        except PermissionError:
+        except Exception:
+            dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
             try:
-                dst2 = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
                 shutil.copy2(src, dst2)
                 saved.append(dst2)
             except Exception as e2:
                 if log_cb:
                     log_cb(f"Note: Could not copy {name} to Download ({e2}).")
-        except Exception as e:
-            if log_cb:
-                log_cb(f"Note: Could not copy {name} to Download ({e}).")
     return saved
 
 
@@ -247,7 +354,6 @@ class KhmerDubApp(App):
 
         root = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
 
-        # Header
         header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         header.add_widget(Label(
             text="[b]KhmerDub Studio Mobile[/b]",
@@ -259,14 +365,12 @@ class KhmerDubApp(App):
         ))
         root.add_widget(header)
 
-        # Scrollable main form
         scroll = ScrollView(do_scroll_x=False)
         body = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=(0, dp(2)))
         body.bind(minimum_height=body.setter("height"))
         scroll.add_widget(body)
         root.add_widget(scroll)
 
-        # 1. Multi-Video Queue card
         body.add_widget(self._section_label("1. Video Files Queue (.mp4 / .mov / .mkv)"))
         vid_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.video_input = TextInput(
@@ -313,7 +417,6 @@ class KhmerDubApp(App):
         )
         body.add_widget(self.video_queue_box)
 
-        # 1B. Offline Whisper.cpp (No API Key) vs Gemini Transcribe
         body.add_widget(self._section_label("1B. Transcribe Engine (Offline Whisper = No API Key)"))
         init_tr_eng = saved.get("transcribe_engine", TRANSCRIBE_ENGINES[0])
         if init_tr_eng not in TRANSCRIBE_ENGINES:
@@ -363,7 +466,6 @@ class KhmerDubApp(App):
         w_row.add_widget(btn_dl_model)
         body.add_widget(w_row)
 
-        # 2. Google Gemini API Key & Model (optional for offline Whisper / free Google Translate)
         body.add_widget(self._section_label("2. Google Gemini API Key & Model (Optional)"))
         self.api_key_input = TextInput(
             text=saved.get("api_key", ""),
@@ -399,7 +501,6 @@ class KhmerDubApp(App):
         model_row.add_widget(btn_save_cfg)
         body.add_widget(model_row)
 
-        # 3. Translation & Voice options
         body.add_widget(self._section_label("3. Translate & Voice Options"))
         init_engine = saved.get("engine", TRANSLATION_ENGINES[0])
         if init_engine not in TRANSLATION_ENGINES:
@@ -460,7 +561,6 @@ class KhmerDubApp(App):
         ))
         body.add_widget(keep_alive_row)
 
-        # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         self.btn_auto_batch = Button(
             text="Auto Run Batch (All Videos)",
@@ -493,7 +593,6 @@ class KhmerDubApp(App):
         batch_row.add_widget(merge_wrap)
         body.add_widget(batch_row)
 
-        # 5. Status only (no script editors or log viewer)
         self.status_label = Label(
             text="Ready.",
             size_hint_y=None,
@@ -507,7 +606,9 @@ class KhmerDubApp(App):
         return root
 
     def on_stop(self):
-        self.keep_alive.release()
+        self.engine.cancel()
+        if hasattr(self, "keep_alive") and self.keep_alive is not None:
+            self.keep_alive.release()
 
     def _section_label(self, text):
         return Label(
@@ -706,7 +807,6 @@ class KhmerDubApp(App):
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
 
-                    # 1. Transcribe
                     self._set_status_threadsafe(f"[{idx}/{total}] Transcribing {vname}...")
                     if "Offline" in tr_eng:
                         orig = self.engine.transcribe_video_offline(
@@ -719,7 +819,6 @@ class KhmerDubApp(App):
                     else:
                         orig = self.engine.transcribe_video(vid, key, model_name=model, temp_dir=self.user_data_dir)
 
-                    # 2. Translate
                     self._set_status_threadsafe(f"[{idx}/{total}] Translating {vname}...")
                     km = self.engine.translate_with_google(
                         orig,
@@ -729,7 +828,6 @@ class KhmerDubApp(App):
                         style_name=style,
                     )
 
-                    # 3. Render
                     self._set_status_threadsafe(f"[{idx}/{total}] Rendering {vname}...")
                     res = self.engine.render_dub(
                         video_path=vid,
