@@ -9,6 +9,13 @@ jobs:
   build-apk:
     runs-on: ubuntu-22.04
 
+    env:
+      AIOHTTP_NO_EXTENSIONS: "1"
+      MULTIDICT_NO_EXTENSIONS: "1"
+      YARL_NO_EXTENSIONS: "1"
+      FROZENLIST_NO_EXTENSIONS: "1"
+      PROPCACHE_NO_EXTENSIONS: "1"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,14 +58,14 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v4-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-
+            ${{ runner.os }}-buildozer-v4-
 
       - name: Install Buildozer & Cython
         run: |
           pip install --upgrade pip
-          pip install buildozer cython==0.29.36
+          pip install buildozer cython==3.0.11
 
       - name: Pre-install Android Build-Tools 34.0.0 & link sdkmanager
         run: |
@@ -69,7 +76,16 @@ jobs:
           ls -la /usr/local/lib/android/sdk/tools/bin/sdkmanager
 
       - name: Build Debug APK
-        run: buildozer -v android debug
+        run: |
+          set -o pipefail
+          buildozer -v android debug 2>&1 | tee build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-log
+          path: build.log
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
