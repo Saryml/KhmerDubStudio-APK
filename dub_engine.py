@@ -121,6 +121,79 @@ TRANSLATION_STYLES = [
     "ខ្លីងាយស្រួលបញ្ចូលសំឡេង",
 ]
 
+
+SMART_RATE_MODE_MAP = {
+    "Off (0% • ល្បឿនដើម)": {"enabled": False, "max_tts_pct": 0, "base_offset": 0, "max_atempo": 1.0},
+    "Slow (-10% • យឺតច្បាស់)": {"enabled": True, "max_tts_pct": 8, "base_offset": -10, "max_atempo": 1.08},
+    "Gentle (+10% • ស្រទន់)": {"enabled": True, "max_tts_pct": 10, "base_offset": 0, "max_atempo": 1.12},
+    "Normal (+18% • ណែនាំ)": {"enabled": True, "max_tts_pct": 18, "base_offset": 0, "max_atempo": 1.22},
+    "Medium (+22% • មធ្យម)": {"enabled": True, "max_tts_pct": 22, "base_offset": 4, "max_atempo": 1.27},
+    "Quick (+26% • រហ័ស)": {"enabled": True, "max_tts_pct": 26, "base_offset": 6, "max_atempo": 1.32},
+    "Fast (+32% • លឿនបំផុត)": {"enabled": True, "max_tts_pct": 32, "base_offset": 8, "max_atempo": 1.38},
+}
+SMART_RATE_OPTIONS = list(SMART_RATE_MODE_MAP.keys())
+DEFAULT_SMART_RATE_MODE = "Normal (+18% • ណែនាំ)"
+
+
+def _estimate_khmer_speech_seconds(text):
+    stripped = re.sub(r"\s+", "", text or "")
+    if not stripped:
+        return 0.45
+    kh_chars = len(re.findall(r"[\u1780-\u17FF]", stripped))
+    other_chars = max(0, len(stripped) - kh_chars)
+    punct = len(re.findall(r"[។៕,.!?;:៖]", stripped))
+    units = max(1.0, (kh_chars * 0.78) + (other_chars * 0.85) + (punct * 1.4))
+    return max(0.45, 0.25 + (units * 0.160))
+
+
+def _compute_smart_tts_rate(text, slot_duration, smart_rate_mode=DEFAULT_SMART_RATE_MODE, is_female=False):
+    """Compute per-line voice (rate_str, pitch_str, max_atempo) so each line gets natural Slow/Normal/Fast pacing."""
+    import math
+    cfg = SMART_RATE_MODE_MAP.get(smart_rate_mode or DEFAULT_SMART_RATE_MODE, SMART_RATE_MODE_MAP[DEFAULT_SMART_RATE_MODE])
+    txt = (text or "").strip()
+
+    # Base emotion/character pacing so lines are NOT all one uniform speed
+    rate_pct = int(cfg.get("base_offset", 0))
+    pitch_hz = 0
+    if any(w in txt for w in ("យំ", "សោកសៅ", "ឈឺចាប់", "អាណិត", "ស្លាប់", "បាត់បង់", "ទឹកភ្នែក", "ខូចចិត្ត")):
+        rate_pct -= 8
+        pitch_hz -= 3
+    elif any(w in txt for w in ("ខឹង", "ឆ្កួត", "ស្អប់", "ឈប់ភ្លាម", "សម្លាប់", "ជួយផង", "គ្រោះថ្នាក់")) or txt.count("!") >= 2:
+        rate_pct += 8
+        pitch_hz += 3
+    elif any(w in txt for w in ("សប្បាយ", "អស្ចារ្យ", "ជោគជ័យ", "រីករាយ", "អបអរ")):
+        rate_pct += 5
+        pitch_hz += 2
+    elif "?" in txt or "មែនទេ" in txt or "យ៉ាងម៉េច" in txt:
+        rate_pct += 2
+        pitch_hz += 2
+
+    # Subtle speaker character difference (male slightly calmer, female slightly brighter)
+    if is_female:
+        rate_pct += 2
+        pitch_hz += 1
+    else:
+        rate_pct -= 1
+
+    # Slot-fit adjustment ONLY when Smart Rate is enabled (never speed up short lines unnecessarily)
+    if cfg["enabled"]:
+        est = _estimate_khmer_speech_seconds(txt)
+        slot = max(0.32, float(slot_duration or 1.0))
+        target = max(0.32, slot * 0.88)
+        if est > target:
+            needed = min(int(cfg["max_tts_pct"]), int(math.ceil((est / target - 1.0) * 100.0)))
+            rate_pct = max(rate_pct, needed)
+        elif est < (slot * 0.45) and slot >= 2.2:
+            # Plenty of time in slot -> relax pacing
+            rate_pct = min(rate_pct, -4)
+        max_cap = int(cfg["max_tts_pct"])
+    else:
+        max_cap = 10
+
+    rate_pct = max(-18, min(max_cap, int(round(rate_pct))))
+    pitch_hz = max(-12, min(12, int(round(pitch_hz))))
+    return f"{rate_pct:+d}%", f"{pitch_hz:+d}Hz", float(cfg["max_atempo"])
+
 VOICE_MODES = [
     "Auto [M]/[F] (Piseth & Sreymom)",
     "Alternating (Male/Female)",
@@ -1103,6 +1176,8 @@ class KhmerDubEngine:
         orig_volume=0.0,
         ai_volume=1.2,
         burn_subtitles=False,
+        smart_rate_mode=DEFAULT_SMART_RATE_MODE,
+        temp_dir=None,
     ):
         self._check_cancel()
         if edge_tts is None:
@@ -1114,7 +1189,9 @@ class KhmerDubEngine:
         os.makedirs(out_dir, exist_ok=True)
         has_video = bool(video_path and os.path.exists(video_path))
         base = os.path.splitext(os.path.basename(video_path))[0] if has_video else "khmer_dub"
-        work_dir = os.path.join(out_dir, f".tmp_{uuid.uuid4().hex[:8]}")
+        temp_root = temp_dir or os.path.join(out_dir, ".temp")
+        os.makedirs(temp_root, exist_ok=True)
+        work_dir = os.path.join(temp_root, f"render_{uuid.uuid4().hex[:8]}")
         os.makedirs(work_dir, exist_ok=True)
 
         srt_path = os.path.join(out_dir, f"{base}_khmer.srt")
@@ -1136,25 +1213,27 @@ class KhmerDubEngine:
                 if not clean_txt:
                     continue
                 mp3_p = os.path.join(work_dir, f"clip_{idx:04d}.mp3")
-                self._status(f"Generating Khmer TTS ({idx}/{total})...")
+                is_f = (voice == FEMALE_VOICE_ID)
+                tts_rate, tts_pitch, _ = _compute_smart_tts_rate(clean_txt, max(0.30, e_sec - s_sec), smart_rate_mode, is_female=is_f)
+                self._status(f"Generating Khmer TTS ({idx}/{total}, {tts_rate}/{tts_pitch})...")
                 try:
-                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                    loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch))
                     if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                         clips_map[idx] = (mp3_p, s_sec, e_sec)
                 except Exception as err:
                     last_tts_err = err
-                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p))
+                    failed_items.append((idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch))
                     self._log(f"TTS line #{idx} warning: {err}")
 
             # Sequential retry pass for any failed clips
             if failed_items:
                 self._log(f"Retrying {len(failed_items)} failed TTS line(s)...")
                 time.sleep(1.0)
-                for idx, s_sec, e_sec, voice, clean_txt, mp3_p in failed_items:
+                for idx, s_sec, e_sec, voice, clean_txt, mp3_p, tts_rate, tts_pitch in failed_items:
                     self._check_cancel()
                     self._status(f"Retrying TTS line #{idx}...")
                     try:
-                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p))
+                        loop.run_until_complete(self._synth_edge_tts_fallback(clean_txt, voice, mp3_p, rate=tts_rate, pitch=tts_pitch))
                         if os.path.exists(mp3_p) and os.path.getsize(mp3_p) > 200:
                             clips_map[idx] = (mp3_p, s_sec, e_sec)
                             self._log(f"TTS line #{idx} retry succeeded!")
@@ -1191,16 +1270,28 @@ class KhmerDubEngine:
             voice_wav = os.path.join(work_dir, "voice_track.wav")
             buf = bytearray(total_samples * 2)
 
-            for clip_p, s_sec, _ in clips:
+            sr_cfg = SMART_RATE_MODE_MAP.get(smart_rate_mode or DEFAULT_SMART_RATE_MODE, SMART_RATE_MODE_MAP[DEFAULT_SMART_RATE_MODE])
+            sr_max_atempo = float(sr_cfg["max_atempo"])
+            for c_i, (clip_p, s_sec, e_sec) in enumerate(clips):
                 self._check_cancel()
+                af_parts = []
+                if sr_cfg["enabled"] and sr_max_atempo > 1.01:
+                    next_s = clips[c_i + 1][1] if c_i + 1 < len(clips) else total_dur
+                    gap_dur = max(0.25, (next_s - s_sec) - 0.04)
+                    clip_dur = self._get_media_duration(clip_p)
+                    if clip_dur > gap_dur:
+                        ratio = min(sr_max_atempo, clip_dur / gap_dur)
+                        if ratio > 1.02:
+                            af_parts.append(f"atempo={ratio:.3f}")
+                af_parts.append(f"volume={ai_volume:.2f}")
                 proc = subprocess.run(
                     [
                         ffmpeg_bin, "-v", "error", "-i", clip_p,
-                        "-af", f"volume={ai_volume:.2f}",
+                        "-af", ",".join(af_parts),
                         "-f", "s16le", "-acodec", "pcm_s16le",
                         "-ar", str(sr), "-ac", "1", "pipe:1",
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
                 )
                 pcm = proc.stdout
                 if not pcm:
@@ -1243,7 +1334,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
                 )
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1255,7 +1346,7 @@ class KhmerDubEngine:
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
                 )
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio encode failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1296,7 +1387,7 @@ class KhmerDubEngine:
                             "-shortest", "-movflags", "+faststart",
                             out_mp4,
                         ],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
                     )
                 if res.returncode != 0:
                     raise RuntimeError(f"FFmpeg merge failed: {res.stderr.decode('utf-8', errors='replace')[-250:]}")
@@ -1305,3 +1396,59 @@ class KhmerDubEngine:
             return {"srt": srt_path, "audio": out_m4a, "video": out_mp4}
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def merge_videos(self, video_paths, out_mp4_path):
+        """Concatenate multiple rendered MP4 videos into one MP4 (fast stream-copy first, re-encode fallback)."""
+        self._check_cancel()
+        valid = [p for p in (video_paths or []) if p and os.path.isfile(p) and os.path.getsize(p) > 0]
+        if len(valid) < 2:
+            return valid[0] if valid else None
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg binary (libffmpeg.so) is required to merge videos.")
+
+        os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
+        list_txt = os.path.join(os.path.dirname(os.path.abspath(out_mp4_path)), f".concat_{uuid.uuid4().hex[:8]}.txt")
+        try:
+            lines = []
+            for vp in valid:
+                safe_p = os.path.abspath(vp).replace("\\", "/").replace("'", "'\\''")
+                lines.append(f"file '{safe_p}'")
+            with open(list_txt, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+
+            self._status(f"Merging {len(valid)} videos (fast copy)...")
+            self._log(f"Merging {len(valid)} rendered videos -> {out_mp4_path}")
+            cmd_copy = [
+                ffmpeg_bin, "-y", "-f", "concat", "-safe", "0",
+                "-i", list_txt, "-c", "copy", "-movflags", "+faststart",
+                out_mp4_path,
+            ]
+            res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+            if res.returncode == 0 and os.path.isfile(out_mp4_path) and os.path.getsize(out_mp4_path) > 0:
+                self._log(f"Merged video saved (fast copy): {out_mp4_path}")
+                return out_mp4_path
+
+            self._status(f"Merging {len(valid)} videos (re-encoding)...")
+            self._log("Stream-copy merge failed; retrying with libx264/aac re-encode...")
+            cmd_enc = [
+                ffmpeg_bin, "-y", "-f", "concat", "-safe", "0",
+                "-i", list_txt,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+                "-movflags", "+faststart",
+                out_mp4_path,
+            ]
+            res2 = subprocess.run(cmd_enc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+            if res2.returncode != 0 or not os.path.isfile(out_mp4_path) or os.path.getsize(out_mp4_path) == 0:
+                err_tail = res2.stderr.decode("utf-8", errors="replace").strip()[-260:]
+                raise RuntimeError(f"FFmpeg merge all failed: {err_tail}")
+            self._log(f"Merged video saved (re-encoded): {out_mp4_path}")
+            return out_mp4_path
+        finally:
+            if os.path.exists(list_txt):
+                try:
+                    os.remove(list_txt)
+                except OSError:
+                    pass
