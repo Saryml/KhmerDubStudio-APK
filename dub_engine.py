@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -549,8 +550,17 @@ class KhmerDubEngine:
                         break
 
                     raise RuntimeError(last_err)
+                except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
+                    last_err = f"Network/timeout error ({cur_model}): {e}"
+                    if attempt == 0:
+                        self._status(f"Timeout ({cur_model}) — retrying...")
+                        self._log(f"{last_err}; retrying in 2s...")
+                        time.sleep(2.0)
+                        continue
+                    self._log(f"{last_err}; switching to next model...")
+                    break
 
-        raise RuntimeError(last_err or "All Gemini models failed (404/429). Check API key or switch to Google Translate (Free).")
+        raise RuntimeError(last_err or "All Gemini models failed (404/429/timeout). Check internet or switch to Google Translate (Free).")
 
     def _upload_gemini_file(self, api_key, file_path, mime_type):
         clean_key = (api_key or "").strip()
@@ -859,9 +869,21 @@ class KhmerDubEngine:
         query = urllib.parse.urlencode({"q": text[:480], "langpair": f"{sl}|{target_lang}"})
         url = f"https://api.mymemory.translated.net/get?{query}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tr = (data.get("responseData") or {}).get("translatedText")
+        data = None
+        last_mm_err = None
+        for attempt in range(2):
+            self._check_cancel()
+            try:
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                break
+            except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
+                last_mm_err = e
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise last_mm_err
+        tr = ((data or {}).get("responseData") or {}).get("translatedText")
         if tr and isinstance(tr, str) and "MYMEMORY WARNING" not in tr.upper():
             return tr.strip()
         raise RuntimeError("MyMemory returned empty/quota translation.")
@@ -879,10 +901,10 @@ class KhmerDubEngine:
             })
             url = f"https://translate.googleapis.com/translate_a/single?{query}"
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            for attempt in range(2):
+            for attempt in range(3):
                 self._check_cancel()
                 try:
-                    with urllib.request.urlopen(req, timeout=20) as resp:
+                    with urllib.request.urlopen(req, timeout=45) as resp:
                         parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
                     if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
                         return "".join(p[0] for p in parsed[0] if isinstance(p, list) and p and isinstance(p[0], str)).strip()
@@ -890,12 +912,22 @@ class KhmerDubEngine:
                 except urllib.error.HTTPError as e:
                     last_err = e
                     if e.code in (429, 503):
-                        if attempt == 0:
+                        if attempt < 2:
                             self._log(f"Google Translate ({client}) HTTP {e.code}; retrying in 2s...")
                             time.sleep(2.0)
                             continue
                         break
                     raise
+                except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
+                    last_err = e
+                    if attempt < 2:
+                        wait_s = 2.0 * (attempt + 1)
+                        self._status(f"Google Translate timeout — retrying ({attempt + 2}/3)...")
+                        self._log(f"Google Translate ({client}) timeout: {e}; retrying in {int(wait_s)}s...")
+                        time.sleep(wait_s)
+                        continue
+                    self._log(f"Google Translate ({client}) timed out 3 times; trying fallback...")
+                    break
 
         self._log("Google Translate rate-limited (429); trying MyMemory fallback...")
         out = []

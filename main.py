@@ -272,7 +272,8 @@ def _export_single_mediastore(context, src_path, display_name, mime_type, is_vid
     - Audio & SRT go to Download/KhmerDubStudio (visible in Files / Downloads)
     Returns (display_location, content_uri_str).
     """
-    from jnius import autoclass, cast
+    from jnius import autoclass
+    Integer = autoclass("java.lang.Integer")
 
     BuildVersion = autoclass("android.os.Build$VERSION")
     if BuildVersion.SDK_INT < 29:
@@ -296,7 +297,7 @@ def _export_single_mediastore(context, src_path, display_name, mime_type, is_vid
         collection = MediaStoreDownloads.getContentUri("external_primary")
 
     values.put("relative_path", rel_path)
-    values.put("is_pending", cast("java.lang.Integer", 1))
+    values.put("is_pending", Integer(1))
 
     uri = resolver.insert(collection, values)
     if uri is None:
@@ -312,7 +313,7 @@ def _export_single_mediastore(context, src_path, display_name, mime_type, is_vid
         out_stream = None
 
         done_vals = ContentValues()
-        done_vals.put("is_pending", cast("java.lang.Integer", 0))
+        done_vals.put("is_pending", Integer(0))
         resolver.update(uri, done_vals, None, None)
         return f"{rel_path}/{display_name}", str(uri.toString())
     except Exception:
@@ -392,7 +393,7 @@ def _export_to_public_downloads(file_paths, log_cb=None):
             dst = os.path.join(pub_dir, name)
             try:
                 shutil.copy2(src, dst)
-            except PermissionError:
+            except (PermissionError, FileExistsError, OSError):
                 dst = os.path.join(pub_dir, f"{stem}_{stamp}{ext}")
                 shutil.copy2(src, dst)
             _scan_media_file(context, dst, mime_type)
