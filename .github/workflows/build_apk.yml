@@ -89,23 +89,27 @@ jobs:
           p = Path(".buildozer/android/platform/python-for-android/pythonforandroid/build.py")
           text = p.read_text()
 
-          if "SKIP_ANDROID_WHEEL_PATCH" in text:
-              print("Patch already applied.")
+          if "SKIP_ANDROID_WHEEL_PATCH_V2" in text:
+              print("V2 patch already applied.")
           else:
-              # p4a's dry-run resolver adds prebuilt android_24_arm64_v8a.whl URLs
-              # (e.g. charset_normalizer-3.5.3) even when the recipe already built
-              # charset-normalizer==2.1.1, and Linux pip then rejects them.
+              # Undo the previous v1 patch (even if restored from cache)
+              text = text.replace("# SKIP_ANDROID_WHEEL_PATCH\n", "")
+              text = text.replace("sed -i /android_/d requirements.txt && ", "")
+
+              # Only strip android_ wheel URLs right before installing requirements.txt
               new_text, count = re.subn(
-                  r"(venv/bin/pip install\b)",
-                  r"sed -i /android_/d requirements.txt && \1",
+                  r"((?:venv/bin/)?pip install[^\n'\"]*-r requirements\.txt)",
+                  r"if [ -f requirements.txt ]; then sed -i /android_/d requirements.txt; fi && \1",
                   text,
                   count=1,
               )
               if count == 1:
-                  p.write_text("# SKIP_ANDROID_WHEEL_PATCH\n" + new_text)
-                  print("Patched build.py to skip conflicting Android wheels.")
+                  p.write_text("# SKIP_ANDROID_WHEEL_PATCH_V2\n" + new_text)
+                  print("Patched build.py (V2) to skip conflicting Android wheels.")
               else:
-                  raise SystemExit("ERROR: Could not find 'venv/bin/pip install' in build.py")
+                  # Still save the cleaned file if Cython's broken sed was removed
+                  p.write_text("# SKIP_ANDROID_WHEEL_PATCH_V2\n" + text)
+                  print("Cleaned old patch; no '-r requirements.txt' pip line found.")
           EOF
 
       - name: Override outdated aiohttp recipe (pure Python 3.14.5)
@@ -130,7 +134,7 @@ jobs:
         run: |
           set -o pipefail
           buildozer -v android debug 2>&1 | tee build.log
-    
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
