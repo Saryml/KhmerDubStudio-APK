@@ -1098,7 +1098,7 @@ class KhmerDubEngine:
         est_dur = max(0.5, chars / 12.0)
         ratio = est_dur / float(slot_dur)
         if ratio > 1.05:
-            pct = min(60, max(5, int(round((ratio - 1.0) * 100))))
+            pct = min(40, max(5, int(round((ratio - 1.0) * 100))))
             return f"+{pct}%"
         if ratio < 0.65 and chars >= 12:
             pct = min(10, max(5, int(round((1.0 - ratio) * 30))))
@@ -1303,7 +1303,7 @@ class KhmerDubEngine:
                 clip_dur = (len(pcm) // 2) / float(sr)
                 if "Smart" in (smart_rate_mode or "") and gap_dur > 0.15 and clip_dur > gap_dur * 1.04:
                     # Speed up cleanly so the FULL sentence finishes without ever cutting off the ending
-                    speed = min(1.85, clip_dur / gap_dur)
+                    speed = min(1.40, clip_dur / gap_dur)
                     af_chain = f"volume={ai_volume:.2f},atempo={speed:.3f}"
                     proc2 = subprocess.run(
                         [
