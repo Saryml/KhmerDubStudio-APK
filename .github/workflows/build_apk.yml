@@ -8,6 +8,14 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64-v8a
+            ffmpeg: arm64
+          - arch: armeabi-v7a
+            ffmpeg: arm
 
     env:
       AIOHTTP_NO_EXTENSIONS: "1"
@@ -27,7 +35,7 @@ jobs:
           python-version: '3.10'
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -42,7 +50,7 @@ jobs:
       - name: Download & bundle Android FFmpeg (64-bit and 32-bit)
         run: |
           set -e
-          for pair in arm64-v8a:arm64 armeabi-v7a:arm; do
+          for pair in ${{ matrix.arch }}:${{ matrix.ffmpeg }}; do
             ABI="${pair%:*}"
             NAME="${pair#*:}"
             mkdir -p "libs/$ABI" "/tmp/ff/$ABI"
@@ -59,15 +67,23 @@ jobs:
             ls -lh "libs/$ABI"
           done
 
+      - name: Select one CPU type for this job
+        run: |
+          sed -i "s/^android.archs = .*/android.archs = ${{ matrix.arch }}/" buildozer.spec
+          sed -i "/^android.add_libs_/d" buildozer.spec
+          VAR=$(echo "${{ matrix.arch }}" | tr '-' '_')
+          sed -i "/^android.archs/a android.add_libs_$VAR = libs/${{ matrix.arch }}/*.so" buildozer.spec
+          grep -E "^android\.(archs|add_libs)" buildozer.spec
+
       - name: Cache Buildozer & Android SDK
         uses: actions/cache@v4
         with:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v10-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v11-${{ matrix.arch }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v10-
+            ${{ runner.os }}-buildozer-v11-${{ matrix.arch }}-
 
       - name: Install Buildozer & Cython
         run: |
@@ -109,12 +125,12 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-error-log
+          name: build-error-log-${{ matrix.arch }}
           path: build.log
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KhmerDubStudio-APK-Standalone
+          name: KhmerDubStudio-APK-${{ matrix.arch }}
           path: bin/*.apk
           if-no-files-found: error
