@@ -67,6 +67,39 @@ jobs:
             ls -lh "libs/$ABI"
           done
 
+      - name: Build offline whisper.cpp binary (libwhisper.so, no API key)
+        run: |
+          set -e
+          ABI="${{ matrix.arch }}"
+          NDK_PATH="/usr/local/lib/android/sdk/ndk/27.3.13750724"
+          rm -rf /tmp/whisper.cpp /tmp/whisper_build
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
+          cmake -S /tmp/whisper.cpp -B /tmp/whisper_build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_LLAMAFILE=OFF \
+            -DGGML_METAL=OFF \
+            -DGGML_CUDA=OFF \
+            -DGGML_VULKAN=OFF
+          cmake --build /tmp/whisper_build --config Release --target whisper-cli -j "$(nproc)"
+          W_BIN=$(find /tmp/whisper_build -type f \( -name "whisper-cli" -o -name "main" \) -executable | head -n 1)
+          if [ -z "$W_BIN" ]; then
+            echo "ERROR: whisper-cli binary not found"
+            find /tmp/whisper_build -maxdepth 4 -type f
+            exit 1
+          fi
+          mkdir -p "libs/$ABI"
+          cp "$W_BIN" "libs/$ABI/libwhisper.so"
+          chmod 755 "libs/$ABI/libwhisper.so"
+          ls -lh "libs/$ABI/"
+
       - name: Select one CPU type for this job
         run: |
           sed -i "s/^android.archs = .*/android.archs = ${{ matrix.arch }}/" buildozer.spec
@@ -81,9 +114,9 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v11-${{ matrix.arch }}-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v12-${{ matrix.arch }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-v11-${{ matrix.arch }}-
+            ${{ runner.os }}-buildozer-v12-${{ matrix.arch }}-
 
       - name: Install Buildozer & Cython
         run: |
