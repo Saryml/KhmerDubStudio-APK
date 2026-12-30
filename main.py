@@ -11,6 +11,11 @@ import json
 import os
 import threading
 
+import certifi
+
+# Android has no CA bundle that Python can find, so HTTPS needs certifi's
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
