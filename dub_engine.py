@@ -2034,10 +2034,14 @@ class KhmerDubEngine:
         if not bvid and not aid:
             raise ValueError("Invalid Bilibili link. Paste a bilibili.com/video/BV... or b23.tv link.")
 
+        # Anonymous public headers (NO SESSDATA, NO login cookies, NO cache)
+        anon_buvid = f"{uuid.uuid4().hex.upper()}{int(time.time()) % 99999:05d}infoc"
         bili_hdrs = {
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Cookie": f"buvid3={anon_buvid}",
+            "Cache-Control": "no-cache",
         }
         self._progress(5, "Fetching Bilibili video info")
         view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
@@ -2091,7 +2095,7 @@ class KhmerDubEngine:
 
         # Fallback: single progressive MP4 (durl)
         play_prog = self._http_get_json(
-            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0",
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0&platform=html5&high_quality=1",
             headers=bili_hdrs,
         )
         durl = ((play_prog.get("data") or {}).get("durl")) if play_prog.get("code") == 0 else None
@@ -2118,44 +2122,95 @@ class KhmerDubEngine:
             raise ValueError("Invalid YouTube link. Paste a youtube.com or youtu.be link.")
 
         self._progress(8, "Fetching YouTube video info")
-        api_url = "https://www.youtube.com/youtubei/v1/player"
+        api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         clients = [
-            {
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID",
-                        "clientVersion": "19.09.37",
-                        "androidSdkVersion": 30,
-                        "hl": "en",
-                        "gl": "US",
-                    }
+            (
+                {
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.youtube.com",
+                    "X-YouTube-Client-Name": "28",
+                    "X-YouTube-Client-Version": "1.60.19",
+                    "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip",
                 },
-                "videoId": vid,
-            },
-            {
-                "context": {
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "19.09.3",
-                        "deviceModel": "iPhone14,3",
-                        "hl": "en",
-                        "gl": "US",
-                    }
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.60.19",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "androidSdkVersion": 32,
+                            "osName": "Android",
+                            "osVersion": "12L",
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
                 },
-                "videoId": vid,
-            },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.youtube.com",
+                    "X-YouTube-Client-Name": "5",
+                    "X-YouTube-Client-Version": "20.10.4",
+                    "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "IOS",
+                            "clientVersion": "20.10.4",
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iPhone",
+                            "osVersion": "18.3.2.22D82",
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.youtube.com",
+                    "X-YouTube-Client-Name": "3",
+                    "X-YouTube-Client-Version": "20.10.38",
+                    "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "androidSdkVersion": 30,
+                            "osName": "Android",
+                            "osVersion": "11",
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
         ]
         last_err = None
-        for payload in clients:
+        for hdrs, payload in clients:
             try:
                 data = json.dumps(payload).encode("utf-8")
                 req = urllib.request.Request(
                     api_url,
                     data=data,
-                    headers={
-                        "Content-Type": "application/json",
-                        "User-Agent": "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
-                    },
+                    headers=hdrs,
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=25) as resp:
