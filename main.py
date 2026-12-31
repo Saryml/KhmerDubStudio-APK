@@ -1357,14 +1357,15 @@ class KhmerDubApp(App):
             try:
                 # If a split duration is selected, split FIRST and run batch ONLY on the split parts
                 # (do NOT run Auto Batch on the original unsplit video).
+                run_videos = list(videos)
                 if split_mins > 0:
                     pre_span = 12.0
                     work_videos = []
-                    for s_idx, orig_vid in enumerate(videos, start=1):
+                    for s_idx, orig_vid in enumerate(run_videos, start=1):
                         s_name = os.path.basename(orig_vid)
-                        p0 = ((s_idx - 1) / max(1, len(videos))) * pre_span
-                        p1 = (s_idx / max(1, len(videos))) * pre_span
-                        self._set_progress_range(p0, p1, f"Split [{s_idx}/{len(videos)}] ")
+                        p0 = ((s_idx - 1) / max(1, len(run_videos))) * pre_span
+                        p1 = (s_idx / max(1, len(run_videos))) * pre_span
+                        self._set_progress_range(p0, p1, f"Split [{s_idx}/{len(run_videos)}] ")
                         self._set_progress_threadsafe(p0, f"Splitting {s_name} ({split_mins} min)...")
                         parts = self.engine.split_video(orig_vid, out_dir, chunk_minutes=split_mins)
                         new_parts = [p for p in parts if os.path.abspath(p) != os.path.abspath(orig_vid)]
@@ -1373,18 +1374,18 @@ class KhmerDubApp(App):
                             work_videos.extend(new_parts)
                         else:
                             work_videos.append(orig_vid)
-                    videos = work_videos
+                    run_videos = work_videos
                     base_offset = pre_span
                 else:
                     base_offset = 0.0
 
-                total = len(videos)
+                total = len(run_videos)
                 will_merge = merge_all and total >= 2
                 end_cap = 92.0 if will_merge else 100.0
                 batch_span = end_cap - base_offset
                 per_vid = batch_span / max(1, total)
 
-                for idx, vid in enumerate(videos, start=1):
+                for idx, vid in enumerate(run_videos, start=1):
                     vname = os.path.basename(vid)
                     v_base = base_offset + (idx - 1) * per_vid
                     prefix = f"[{idx}/{total}] "
@@ -1453,7 +1454,7 @@ class KhmerDubApp(App):
                 if merge_all and len(rendered_mp4s) >= 2:
                     self._set_progress_range(92, 98, "")
                     self._set_progress_threadsafe(92, f"Merging all {len(rendered_mp4s)} videos... (92%)")
-                    first_stem = os.path.splitext(os.path.basename(videos[0]))[0]
+                    first_stem = os.path.splitext(os.path.basename(run_videos[0]))[0]
                     merged_target = os.path.join(out_dir, f"{first_stem}_merged_{len(rendered_mp4s)}vids_khmer.mp4")
                     merged_path = self.engine.merge_videos(rendered_mp4s, merged_target)
                     self._set_progress_threadsafe(98, "Exporting merged video... (98%)")
