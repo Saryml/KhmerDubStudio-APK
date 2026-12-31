@@ -1120,7 +1120,8 @@ class KhmerDubApp(App):
             intent.addCategory(Intent.CATEGORY_OPENABLE)
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
 
-            chooser = Intent.createChooser(intent, "Select Video(s)")
+            JString = autoclass("java.lang.String")
+            chooser = Intent.createChooser(intent, JString("Select Video(s)"))
             PythonActivity.mActivity.startActivityForResult(chooser, PICK_VIDEO_REQUEST_CODE)
         except Exception as e:
             self._show_popup("Gallery Picker Error", f"Could not open Gallery/Photos:\n{e}")
