@@ -495,6 +495,119 @@ def _open_video_uri(uri_str):
         return False
 
 
+PICK_VIDEO_REQUEST_CODE = 4242
+
+
+def _picked_videos_dir(fallback_dir=None):
+    candidates = []
+    if platform == "android":
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+            if ext_dir is not None:
+                candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), "picked_videos"))
+        except Exception:
+            pass
+    if fallback_dir:
+        candidates.append(os.path.join(fallback_dir, "picked_videos"))
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except Exception:
+            continue
+    return fallback_dir or "."
+
+
+def _copy_content_uri_to_local(context, uri, out_dir):
+    """Copy an Android content:// URI (Gallery, Photos, Google Photos, Files) to a real local .mp4 path."""
+    from jnius import autoclass
+    import re
+
+    resolver = context.getContentResolver()
+    display_name = ""
+    cursor = None
+    try:
+        cursor = resolver.query(uri, ["_display_name"], None, None, None)
+        if cursor is not None and cursor.moveToFirst():
+            idx = cursor.getColumnIndex("_display_name")
+            if idx >= 0:
+                val = cursor.getString(idx)
+                if val:
+                    display_name = str(val)
+    except Exception:
+        pass
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    if not display_name:
+        display_name = f"gallery_{int(time.time() * 1000)}.mp4"
+    # Sanitize filename while keeping extension
+    display_name = re.sub(r"[^A-Za-z0-9._-]+", "_", display_name).strip("._") or f"gallery_{int(time.time() * 1000)}.mp4"
+    if not os.path.splitext(display_name)[1]:
+        display_name += ".mp4"
+
+    os.makedirs(out_dir, exist_ok=True)
+    dst_path = os.path.join(out_dir, display_name)
+    # If a different video already exists with the exact same name, make unique
+    if os.path.exists(dst_path):
+        stem, ext = os.path.splitext(display_name)
+        dst_path = os.path.join(out_dir, f"{stem}_{int(time.time())}{ext}")
+
+    in_stream = resolver.openInputStream(uri)
+    if in_stream is None:
+        raise RuntimeError("Could not open selected video stream.")
+
+    FileOutputStream = autoclass("java.io.FileOutputStream")
+    fos = FileOutputStream(dst_path)
+    try:
+        copied = False
+        try:
+            in_ch = in_stream.getChannel()
+            out_ch = fos.getChannel()
+            size = in_ch.size()
+            pos = 0
+            while pos < size:
+                n = in_ch.transferTo(pos, min(4 * 1024 * 1024, size - pos), out_ch)
+                if n <= 0:
+                    break
+                pos += n
+            copied = pos > 0
+        except Exception:
+            copied = False
+
+        if not copied:
+            # Universal fallback for Google Photos / cloud provider streams without FileChannel
+            # Native Java byte[] buffer works on all pyjnius versions with zero copy overhead
+            JArray = autoclass("java.lang.reflect.Array")
+            JByte = autoclass("java.lang.Byte")
+            buf = JArray.newInstance(JByte.TYPE, 65536)
+            while True:
+                n = in_stream.read(buf)
+                if n is None or n <= 0:
+                    break
+                fos.write(buf, 0, n)
+        fos.flush()
+    finally:
+        try:
+            in_stream.close()
+        except Exception:
+            pass
+        try:
+            fos.close()
+        except Exception:
+            pass
+
+    if not os.path.isfile(dst_path) or os.path.getsize(dst_path) == 0:
+        raise RuntimeError("Copied video file is empty.")
+    return dst_path
+
+
 class DraggableSubtitleBox(Label):
     """Touch-draggable Khmer subtitle preview overlay inside the video preview frame."""
 
@@ -561,6 +674,7 @@ class KhmerDubApp(App):
         self.is_busy = False
         self.video_path = ""
         self.video_paths = []
+        self._activity_bound = False
         self.config_file = os.path.join(self.user_data_dir, "khmer_dub_config.json")
         saved = self._load_config()
         self.sub_style = dict(DEFAULT_SUB_STYLE)
@@ -931,15 +1045,142 @@ class KhmerDubApp(App):
         self._set_status_threadsafe("Cleared video queue.")
 
     def _open_file_picker(self, *_):
-        if platform == "android" and not _has_media_permission():
-            self._set_status_threadsafe("Requesting video permission...")
-            def _after_perm(granted):
-                if not granted:
-                    self._set_status_threadsafe("Please allow video permission in Android Settings.")
-                self._show_file_picker_popup()
-            _request_android_permissions(callback=_after_perm)
+        if platform != "android":
+            self._show_file_picker_popup()
             return
-        self._show_file_picker_popup()
+
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(12))
+        box.add_widget(Label(
+            text="Choose where to pick video(s):",
+            size_hint_y=None,
+            height=dp(28),
+            font_size="13sp",
+            color=get_color_from_hex("#cbd5e1"),
+        ))
+        btn_gallery = Button(
+            text="Gallery / Photos / Google Photos",
+            size_hint_y=None,
+            height=dp(48),
+            background_color=get_color_from_hex("#10b981"),
+            bold=True,
+        )
+        btn_files = Button(
+            text="Folder Browser (/sdcard)",
+            size_hint_y=None,
+            height=dp(46),
+            background_color=get_color_from_hex("#0284c7"),
+            bold=True,
+        )
+        btn_cancel = Button(
+            text="Cancel",
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#475569"),
+        )
+        box.add_widget(btn_gallery)
+        box.add_widget(btn_files)
+        box.add_widget(btn_cancel)
+        chooser_popup = Popup(title="Add Video(s)", content=box, size_hint=(0.90, 0.42))
+
+        def _pick_gallery(*_):
+            chooser_popup.dismiss()
+            self._open_android_gallery_picker()
+
+        def _pick_folder(*_):
+            chooser_popup.dismiss()
+            if not _has_media_permission():
+                self._set_status_threadsafe("Requesting video permission...")
+                def _after_perm(granted):
+                    if not granted:
+                        self._set_status_threadsafe("Please allow video permission in Android Settings.")
+                    self._show_file_picker_popup()
+                _request_android_permissions(callback=_after_perm)
+                return
+            self._show_file_picker_popup()
+
+        btn_gallery.bind(on_release=_pick_gallery)
+        btn_files.bind(on_release=_pick_folder)
+        btn_cancel.bind(on_release=chooser_popup.dismiss)
+        chooser_popup.open()
+
+    def _open_android_gallery_picker(self):
+        try:
+            from android import activity
+            from jnius import autoclass
+
+            if not self._activity_bound:
+                activity.bind(on_activity_result=self._on_android_activity_result)
+                self._activity_bound = True
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("video/*")
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, True)
+
+            chooser = Intent.createChooser(intent, "Select Video(s)")
+            PythonActivity.mActivity.startActivityForResult(chooser, PICK_VIDEO_REQUEST_CODE)
+        except Exception as e:
+            self._show_popup("Gallery Picker Error", f"Could not open Gallery/Photos:\n{e}")
+
+    def _on_android_activity_result(self, request_code, result_code, intent):
+        if request_code != PICK_VIDEO_REQUEST_CODE:
+            return
+        try:
+            from jnius import autoclass
+            Activity = autoclass("android.app.Activity")
+            if result_code != Activity.RESULT_OK or intent is None:
+                return
+
+            uris = []
+            clip = intent.getClipData()
+            if clip is not None:
+                count = clip.getItemCount()
+                for i in range(count):
+                    item = clip.getItemAt(i)
+                    if item is not None and item.getUri() is not None:
+                        uris.append(item.getUri())
+            else:
+                data_uri = intent.getData()
+                if data_uri is not None:
+                    uris.append(data_uri)
+
+            if not uris:
+                return
+
+            self._set_status_threadsafe(f"Importing {len(uris)} video(s) from Gallery/Photos...")
+
+            def _import_worker():
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                context = PythonActivity.mActivity
+                out_dir = _picked_videos_dir(fallback_dir=self.user_data_dir)
+                added = 0
+                errors = []
+                for idx, u in enumerate(uris, start=1):
+                    try:
+                        self._set_status_threadsafe(f"Loading video {idx}/{len(uris)} from Gallery/Photos...")
+                        local_path = _copy_content_uri_to_local(context, u, out_dir)
+                        if local_path and local_path not in self.video_paths:
+                            def _append(lp=local_path):
+                                self.video_paths.append(lp)
+                                self.video_path = self.video_paths[0]
+                                self.video_input.text = self.video_path
+                                self._refresh_video_queue_ui()
+                            Clock.schedule_once(lambda *_, f=_append: f())
+                            added += 1
+                    except Exception as err:
+                        errors.append(str(err))
+
+                if added:
+                    self._set_status_threadsafe(f"Added {added} video(s) from Gallery/Photos!")
+                if errors:
+                    self._show_popup("Import Warning", "Some video(s) could not be imported:\n" + "\n".join(errors[:3]))
+
+            threading.Thread(target=_import_worker, daemon=True).start()
+        except Exception as e:
+            self._show_popup("Import Error", str(e))
 
     def _show_file_picker_popup(self):
         start_dir = "/sdcard/Download" if platform == "android" and os.path.isdir("/sdcard/Download") else os.path.expanduser("~")
