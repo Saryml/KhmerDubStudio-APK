@@ -291,7 +291,10 @@ def parse_timed_lines(raw_text):
 
 
 def normalize_khmer_terms(text):
-    if not text or not re.search(r"[\u1780-\u17FF]", text):
+    if not text:
+        return text
+    text = text.replace("S卡", "កាតអេស")
+    if not re.search(r"[\u1780-\u17FF]", text):
         return text
     text = re.sub(r"(?<![A-Za-z])SSS(?![A-Za-z])", "អេសអេសអេស", text)
     text = re.sub(r"(?<![A-Za-z])SS(?![A-Za-z])", "អេសអេស", text)
@@ -307,7 +310,16 @@ def normalize_khmer_terms(text):
     text = text.replace("ធ្វើតម្រាប់តាម", "ធ្វើត្រាប់តាម")
     text = text.replace("ធ្វើដម្រាប់តាម", "ធ្វើត្រាប់តាម")
     text = text.replace("មេដាធមនុស្ស", "មេបិសាច")
+    text = text.replace("សិល្ប៍", "សីល")
     return text.strip()
+
+
+def _collapse_repetition_loops(text):
+    """Collapse 3+ consecutive repeated words/phrases within a single line (matches PC app)."""
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return s
+    return re.sub(r"\b(\S+)(?:\s+\1){2,}\b", r"\1", s)
 
 
 def sanitize_tts_text(raw_text):
@@ -315,7 +327,7 @@ def sanitize_tts_text(raw_text):
     if not clean_text or SKIP_MARKER_RE.match(clean_text):
         return ""
     clean_text = SKIP_INLINE_RE.sub(" ", clean_text)
-    clean_text = normalize_khmer_terms(clean_text)
+    clean_text = _collapse_repetition_loops(normalize_khmer_terms(clean_text))
     if THAI_SCRIPT_RE.search(clean_text) and re.search(r"[\u1780-\u17FF]", clean_text):
         clean_text = THAI_SCRIPT_RE.sub("", clean_text)
     if VIET_ACCENT_RE.search(clean_text) and re.search(r"[\u1780-\u17FF]", clean_text):
@@ -1123,11 +1135,17 @@ class KhmerDubEngine:
             )
             prompt = (
                 f"Translate all {len(batch)} timed lines below into natural spoken Khmer for voice dubbing.\n"
-                "Rules:\n"
-                "- Preserve exact [start - end] timestamps and [M]/[F] tag if present on the input line.\n"
-                "- Translate meaning and emotion naturally; never leave untranslated foreign words.\n"
-                "- Keep character names consistent in Khmer.\n"
-                "- Write S/SS/SSS as អេស / អេសអេស / អេសអេសអេស and Boss as មេ (shopkeeper = ថៅកែ).\n"
+                "Rules (STRICT):\n"
+                "- Preserve exact [start - end] timestamps and [M]/[F] speaker tag if present on the input line.\n"
+                "- Output ONLY pure Khmer script (no Chinese/Thai/Vietnamese/English words mixed in).\n"
+                "- Translate meaning and emotion naturally like Cambodian TV dubbing; keep character names consistent in Khmer.\n"
+                "- Game/monster boss (BOSS / 大BOSS / 领主 / 魔头) -> មេ / មេធំ.\n"
+                "- Shopkeeper/business owner (老板 / 掌柜 / 店主 / 店家 / 老板娘) -> ថៅកែ / ថៅកែស្រី / ម្ចាស់ហាង (NEVER replace ថៅកែ with មេធំ).\n"
+                "- System (系统 / 统子 / 老统 / 统哥) -> ប្រព័ន្ធ / លោកប្រព័ន្ធ (NEVER ថុង).\n"
+                "- 母体 -> មេបិសាច / មេដើម; S卡 -> កាតអេស / កាតកម្រិតអេស; S/SS/SSS -> អេស / អេសអេស / អេសអេសអេស.\n"
+                "- 老 prefix by context: 老夫/老朽/老者/老头 -> តា/លោកតា/ព្រឹទ្ធាចារ្យ; 老祖 -> បុព្វបុរស/លោកតាព្រឹទ្ធាចារ្យ; "
+                "老+surname -> បង/លោក (only ពូ if clearly uncle-aged); 老弟 -> ប្អូន/ប្អូនប្រុស; 老板/老师 -> ថៅកែ/លោកគ្រូ.\n"
+                "- Skip standalone non-verbal SFX (coughing, laughter, sighing, music).\n"
                 "- Output ONLY the translated lines, no markdown or extra notes.\n\n"
                 + "\n".join(batch)
             )
