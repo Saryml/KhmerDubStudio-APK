@@ -2203,6 +2203,7 @@ class KhmerDubEngine:
                 },
             ),
         ]
+        ffmpeg_bin = find_ffmpeg()
         last_err = None
         for hdrs, payload in clients:
             try:
@@ -2221,23 +2222,94 @@ class KhmerDubEngine:
                     last_err = f"YouTube unavailable: {reason}"
                     continue
                 sd = info.get("streamingData") or {}
+                title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
+                safe_name = self._sanitize_dl_filename(title, fallback=f"youtube_{vid}")
+                out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
+                dl_hdrs = {
+                    "User-Agent": hdrs.get("User-Agent", ""),
+                    "Origin": "https://www.youtube.com",
+                    "Referer": "https://www.youtube.com/",
+                }
+
+                # 1. Try progressive MP4 (single combined video+audio stream)
                 formats = sd.get("formats") or []
                 mp4_fmts = [
                     f for f in formats
                     if f.get("url") and "video/mp4" in str(f.get("mimeType") or "").lower()
                 ]
-                if not mp4_fmts:
+                if mp4_fmts:
+                    mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
+                    stream_url = mp4_fmts[0]["url"]
+                    self._download_stream_to_file(
+                        stream_url, out_mp4, headers=dl_hdrs, prog_start=12, prog_end=98, label="YouTube MP4"
+                    )
+                    self._progress(100, "YouTube download complete")
+                    return out_mp4, title
+
+                # 2. Fallback: adaptiveFormats (separate MP4 video + M4A audio) muxed via bundled FFmpeg
+                adaptive = sd.get("adaptiveFormats") or []
+                if ffmpeg_bin and adaptive:
+                    v_fmts = [
+                        f for f in adaptive
+                        if f.get("url") and "video/mp4" in str(f.get("mimeType") or "").lower()
+                    ]
+                    a_fmts = [
+                        f for f in adaptive
+                        if f.get("url") and "audio/mp4" in str(f.get("mimeType") or "").lower()
+                    ]
+                    if v_fmts and a_fmts:
+                        # Prefer H.264 (avc1) for widest Android compatibility and <= 720p
+                        v_fmts.sort(
+                            key=lambda x: (
+                                0 if "avc1" in str(x.get("mimeType") or "").lower() else 1,
+                                0 if int(x.get("height") or 0) <= 720 else 1,
+                                -int(x.get("height") or 0),
+                                -int(x.get("bitrate") or x.get("averageBitrate") or 0),
+                            )
+                        )
+                        a_fmts.sort(
+                            key=lambda x: int(x.get("bitrate") or x.get("averageBitrate") or 0),
+                            reverse=True,
+                        )
+                        v_url = v_fmts[0]["url"]
+                        a_url = a_fmts[0]["url"]
+                        uid = uuid.uuid4().hex[:6]
+                        tmp_v = os.path.join(out_dir, f".yt_v_{uid}.mp4")
+                        tmp_a = os.path.join(out_dir, f".yt_a_{uid}.m4a")
+                        try:
+                            self._download_stream_to_file(
+                                v_url, tmp_v, headers=dl_hdrs, prog_start=12, prog_end=68, label="YouTube Video"
+                            )
+                            self._download_stream_to_file(
+                                a_url, tmp_a, headers=dl_hdrs, prog_start=68, prog_end=90, label="YouTube Audio"
+                            )
+                            self._progress(92, "Muxing YouTube MP4")
+                            res = subprocess.run(
+                                [ffmpeg_bin, "-y", "-i", tmp_v, "-i", tmp_a, "-c", "copy", "-movflags", "+faststart", out_mp4],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                            )
+                            if res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                                self._progress(100, "YouTube download complete")
+                                return out_mp4, title
+                            last_err = f"FFmpeg YouTube mux failed: {res.stderr.decode('utf-8', errors='replace')[-200:]}"
+                        finally:
+                            for tp in (tmp_v, tmp_a):
+                                if os.path.exists(tp):
+                                    try:
+                                        os.remove(tp)
+                                    except OSError:
+                                        pass
+                        continue
+
+                # Report why no usable stream was found
+                has_cipher = any(f.get("signatureCipher") or f.get("cipher") for f in (formats + adaptive))
+                if has_cipher:
+                    last_err = "YouTube returned encrypted stream URLs (signatureCipher) for this video."
+                elif adaptive and not ffmpeg_bin:
+                    last_err = "Only separate YouTube streams were returned, and FFmpeg is not available to merge them."
+                else:
                     last_err = "No direct MP4 stream found (YouTube may require yt-dlp for this video)."
-                    continue
-                # Pick highest progressive MP4 <= 720p
-                mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
-                stream_url = mp4_fmts[0]["url"]
-                title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
-                safe_name = self._sanitize_dl_filename(title, fallback=f"youtube_{vid}")
-                out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
-                self._download_stream_to_file(stream_url, out_mp4, prog_start=12, prog_end=98, label="YouTube MP4")
-                self._progress(100, "YouTube download complete")
-                return out_mp4, title
+                continue
             except InterruptedError:
                 raise
             except Exception as e:
