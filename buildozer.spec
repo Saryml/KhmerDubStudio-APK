@@ -8,7 +8,7 @@ source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf,so
 version = 1.1.3
 
-requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,tabulate,typing_extensions,pyjnius
+requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,yt-dlp,tabulate,typing_extensions,pyjnius
 
 orientation = portrait
 fullscreen = 0
