@@ -496,6 +496,8 @@ def _open_video_uri(uri_str):
 
 
 PICK_VIDEO_REQUEST_CODE = 4242
+GITHUB_MAIN_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/main/app_main.py"
+GITHUB_ENGINE_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/main/dub_engine.py"
 
 
 def _picked_videos_dir(fallback_dir=None):
@@ -951,15 +953,26 @@ class KhmerDubApp(App):
         prog_row.add_widget(self.progress_pct_label)
         prog_wrap.add_widget(prog_row)
 
+        status_row = BoxLayout(size_hint_y=None, height=dp(28), spacing=dp(6))
         self.status_label = Label(
             text="Ready.",
-            size_hint_y=None,
-            height=dp(26),
             font_size="12sp",
             color=get_color_from_hex("#38bdf8"),
             halign="left",
+            valign="middle",
         )
-        prog_wrap.add_widget(self.status_label)
+        self.btn_check_update = Button(
+            text="Check Update",
+            size_hint_x=None,
+            width=dp(106),
+            font_size="11sp",
+            bold=True,
+            background_color=get_color_from_hex("#2563eb"),
+        )
+        self.btn_check_update.bind(on_release=self._start_check_update)
+        status_row.add_widget(self.status_label)
+        status_row.add_widget(self.btn_check_update)
+        prog_wrap.add_widget(status_row)
         root.add_widget(prog_wrap)
 
         return root
@@ -1407,6 +1420,94 @@ class KhmerDubApp(App):
 
         popup.open()
         Clock.schedule_once(_apply_sub_visual, 0.15)
+
+    def _start_check_update(self, *_):
+        if self.is_busy:
+            self._set_status_threadsafe("Wait for current task to finish first.")
+            return
+        self.btn_check_update.disabled = True
+        self._set_status_threadsafe("Checking GitHub for updates...")
+
+        def _worker():
+            import ssl
+            import urllib.request
+            updated = []
+            errors = []
+            try:
+                ca = certifi.where()
+                ctx = ssl.create_default_context(cafile=ca)
+            except Exception:
+                ctx = None
+
+            base_dir = os.environ.get("KHMERDUB_APP_DIR") or _APP_DIR
+            remote_dir = None
+            for cand in (
+                os.path.join(base_dir, "remote_code"),
+                os.path.join(os.path.expanduser("~"), "khmerdub_remote_code"),
+            ):
+                try:
+                    os.makedirs(cand, exist_ok=True)
+                    remote_dir = cand
+                    break
+                except Exception:
+                    continue
+
+            if not remote_dir:
+                Clock.schedule_once(lambda *_: setattr(self.btn_check_update, "disabled", False))
+                self._show_popup("Update Error", "Could not create writable folder for updates.")
+                return
+
+            for fname, url in (("dub_engine.py", GITHUB_ENGINE_URL), ("app_main.py", GITHUB_MAIN_URL)):
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        headers={"User-Agent": "KhmerDubUpdater/1.0", "Cache-Control": "no-cache"},
+                    )
+                    if ctx is not None:
+                        resp_ctx = urllib.request.urlopen(req, timeout=15, context=ctx)
+                    else:
+                        resp_ctx = urllib.request.urlopen(req, timeout=15)
+                    with resp_ctx as resp:
+                        new_code = resp.read().decode("utf-8")
+                    if len(new_code.strip()) < 200:
+                        errors.append(f"{fname}: empty response")
+                        continue
+                    compile(new_code, fname, "exec")
+
+                    target_p = os.path.join(remote_dir, fname)
+                    old_code = None
+                    if os.path.isfile(target_p):
+                        with open(target_p, "r", encoding="utf-8", errors="replace") as rf:
+                            old_code = rf.read()
+                    elif os.path.isfile(os.path.join(base_dir, fname)):
+                        with open(os.path.join(base_dir, fname), "r", encoding="utf-8", errors="replace") as rf:
+                            old_code = rf.read()
+
+                    if old_code != new_code:
+                        tmp_p = target_p + ".tmp"
+                        with open(tmp_p, "w", encoding="utf-8") as wf:
+                            wf.write(new_code)
+                        os.replace(tmp_p, target_p)
+                        updated.append(fname)
+                except Exception as e:
+                    errors.append(f"{fname}: {e}")
+
+            Clock.schedule_once(lambda *_: setattr(self.btn_check_update, "disabled", False))
+            if updated:
+                self._set_status_threadsafe("Update ready! Restart app to apply.")
+                self._show_popup(
+                    "Update Downloaded",
+                    "Updated from GitHub:\n- " + "\n- ".join(updated)
+                    + "\n\nClose and reopen the app to apply the new version.",
+                )
+            elif errors:
+                self._set_status_threadsafe("Update check failed.")
+                self._show_popup("Update Error", "\n".join(errors))
+            else:
+                self._set_status_threadsafe("Already up to date!")
+                self._show_popup("Up to Date", "You already have the latest version from GitHub.")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _stop_job(self, *_):
         self.engine.cancel()
