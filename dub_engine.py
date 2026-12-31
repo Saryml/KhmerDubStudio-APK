@@ -61,7 +61,7 @@ WHISPER_MODEL_URLS = {
     "base": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
 }
 
-WHISPER_LANGS = ["auto", "zh", "en", "ja", "ko", "th", "km"]
+WHISPER_LANGS = ["zh", "auto", "en", "ja", "ko", "th", "km"]
 
 SRT_TIME_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3})")
 
@@ -91,6 +91,7 @@ GEMINI_FLASH_LATEST_ENGINE = "Google Gemini Flash Latest"
 GOOGLE_FREE_ENGINE = "Google Translate (Free - No Key)"
 
 TRANSLATION_ENGINES = [
+    GOOGLE_FREE_ENGINE,
     GEMINI_AUTO_ENGINE,
     GEMINI_38_FLASH_ENGINE,
     GEMINI_36_FLASH_ENGINE,
@@ -99,7 +100,6 @@ TRANSLATION_ENGINES = [
     GEMINI_3_FLASH_ENGINE,
     GEMINI_25_LITE_ENGINE,
     GEMINI_FLASH_LATEST_ENGINE,
-    GOOGLE_FREE_ENGINE,
 ]
 
 ENGINE_GEMINI_MODEL_MAP = {

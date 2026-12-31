@@ -660,9 +660,9 @@ class KhmerDubApp(App):
             background_color=get_color_from_hex("#1e293b"),
             color=(1, 1, 1, 1),
         )
-        init_w_lang = saved.get("whisper_lang", "auto")
+        init_w_lang = saved.get("whisper_lang", "zh")
         if init_w_lang not in WHISPER_LANGS:
-            init_w_lang = "auto"
+            init_w_lang = "zh"
         self.whisper_lang_spinner = Spinner(
             text=init_w_lang,
             values=WHISPER_LANGS,
@@ -734,51 +734,11 @@ class KhmerDubApp(App):
         )
         body.add_widget(self.engine_spinner)
 
-        self.style_spinner = Spinner(
-            text=saved.get("style", TRANSLATION_STYLES[0]),
-            values=TRANSLATION_STYLES,
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#1e293b"),
-            color=(1, 1, 1, 1),
-        )
-        body.add_widget(self.style_spinner)
-
-        self.voice_spinner = Spinner(
-            text=saved.get("voice_mode", VOICE_MODES[0]),
-            values=VOICE_MODES,
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#1e293b"),
-            color=(1, 1, 1, 1),
-        )
-        body.add_widget(self.voice_spinner)
-
-        init_sr = saved.get("smart_rate", SMART_RATE_MODES[0])
-        if init_sr not in SMART_RATE_MODES:
-            init_sr = SMART_RATE_MODES[0]
-        self.smart_rate_spinner = Spinner(
-            text=init_sr,
-            values=SMART_RATE_MODES,
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#1e293b"),
-            color=(1, 1, 1, 1),
-        )
-        body.add_widget(self.smart_rate_spinner)
-
-        init_duck = saved.get("orig_duck_mode", ORIG_DUCK_MODES[0])
-        if init_duck not in ORIG_DUCK_MODES:
-            init_duck = ORIG_DUCK_MODES[0]
-        self.orig_duck_spinner = Spinner(
-            text=init_duck,
-            values=ORIG_DUCK_MODES,
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#1e293b"),
-            color=(1, 1, 1, 1),
-        )
-        body.add_widget(self.orig_duck_spinner)
+        # Fixed defaults (hidden from UI for a cleaner layout)
+        self.default_style = TRANSLATION_STYLES[0]          # រឿងចិនបុរាណ & សម័យ
+        self.default_voice_mode = VOICE_MODES[0]            # Auto [M]/[F] (Piseth & Sreymom)
+        self.default_smart_rate = SMART_RATE_MODES[0]       # Smart Rate (Auto Fit Slot)
+        self.default_orig_duck = ORIG_DUCK_MODES[0]         # Original Audio: 8% (Mute ±1s)
 
         split_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         init_split = saved.get("split_video_mode", SPLIT_VIDEO_MODES[0])
@@ -945,10 +905,10 @@ class KhmerDubApp(App):
             "api_key": self.api_key_input.text.strip(),
             "model": self.gemini_model,
             "engine": self.engine_spinner.text,
-            "style": self.style_spinner.text,
-            "voice_mode": self.voice_spinner.text,
-            "smart_rate": self.smart_rate_spinner.text,
-            "orig_duck_mode": self.orig_duck_spinner.text,
+            "style": self.default_style,
+            "voice_mode": self.default_voice_mode,
+            "smart_rate": self.default_smart_rate,
+            "orig_duck_mode": self.default_orig_duck,
             "split_video_mode": self.split_video_spinner.text,
             "transcribe_engine": self.transcribe_engine_spinner.text,
             "whisper_model": self.whisper_model_spinner.text,
@@ -1384,12 +1344,12 @@ class KhmerDubApp(App):
         w_lang = self.whisper_lang_spinner.text
         model_dir = os.path.join(self.user_data_dir, "whisper_models")
         trans_eng = self.engine_spinner.text
-        style = self.style_spinner.text
+        style = self.default_style
         key = self.api_key_input.text.strip()
         model = self.gemini_model
-        voice_mode = self.voice_spinner.text
-        smart_rate_mode = self.smart_rate_spinner.text
-        orig_volume, duck_mute_pad = parse_orig_duck_mode(self.orig_duck_spinner.text)
+        voice_mode = self.default_voice_mode
+        smart_rate_mode = self.default_smart_rate
+        orig_volume, duck_mute_pad = parse_orig_duck_mode(self.default_orig_duck)
         split_mins = parse_split_minutes(self.split_video_spinner.text)
         burn = bool(self.burn_sub_cb.active)
         merge_all = bool(self.merge_all_cb.active)
