@@ -496,6 +496,14 @@ def _open_video_uri(uri_str):
 
 
 PICK_VIDEO_REQUEST_CODE = 4242
+PICK_LOGO_REQUEST_CODE = 4243
+DEFAULT_LOGO_CONFIG = {
+    "enabled": False,
+    "path": "",
+    "pos_x": 0.85,
+    "pos_y": 0.10,
+    "size_frac": 0.16,
+}
 GITHUB_MAIN_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/main/app_main.py"
 GITHUB_ENGINE_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/main/dub_engine.py"
 
@@ -536,6 +544,28 @@ def _picked_videos_dir(fallback_dir=None):
             pass
     if fallback_dir:
         candidates.append(os.path.join(fallback_dir, "picked_videos"))
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except Exception:
+            continue
+    return fallback_dir or "."
+
+
+def _picked_logos_dir(fallback_dir=None):
+    candidates = []
+    if platform == "android":
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+            if ext_dir is not None:
+                candidates.append(os.path.join(str(ext_dir.getAbsolutePath()), "picked_logos"))
+        except Exception:
+            pass
+    if fallback_dir:
+        candidates.append(os.path.join(fallback_dir, "picked_logos"))
     for d in candidates:
         try:
             os.makedirs(d, exist_ok=True)
@@ -699,6 +729,51 @@ class DraggableSubtitleBox(Label):
         return super().on_touch_up(touch)
 
 
+class DraggableLogoBox(Image):
+    """Touch-draggable logo image overlay inside the video preview frame."""
+
+    def __init__(self, on_move_cb=None, **kwargs):
+        super().__init__(**kwargs)
+        self._on_move_cb = on_move_cb
+        self._drag_offset = (0.0, 0.0)
+        with self.canvas.after:
+            self._bd_color = Color(0.98, 0.75, 0.14, 0.9)
+            self._bd_line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.1)
+        self.bind(pos=self._sync_bd, size=self._sync_bd)
+
+    def _sync_bd(self, *_):
+        self._bd_line.rectangle = (self.x, self.y, self.width, self.height)
+
+    def on_touch_down(self, touch):
+        if self.opacity > 0.05 and self.collide_point(*touch.pos):
+            touch.grab(self)
+            self._drag_offset = (self.center_x - touch.x, self.center_y - touch.y)
+            return True
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self and self.parent is not None:
+            p = self.parent
+            nx = touch.x + self._drag_offset[0]
+            ny = touch.y + self._drag_offset[1]
+            half_w = self.width * 0.5
+            half_h = self.height * 0.5
+            self.center_x = max(p.x + half_w, min(p.right - half_w, nx))
+            self.center_y = max(p.y + half_h, min(p.top - half_h, ny))
+            if self._on_move_cb:
+                self._on_move_cb()
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            if self._on_move_cb:
+                self._on_move_cb()
+            return True
+        return super().on_touch_up(touch)
+
+
 class KhmerDubApp(App):
     title = "Video Translator AI by SARY"
 
@@ -722,6 +797,10 @@ class KhmerDubApp(App):
         self.sub_style = dict(DEFAULT_SUB_STYLE)
         if isinstance(saved.get("sub_style"), dict):
             self.sub_style.update(saved["sub_style"])
+        self.logo_config = dict(DEFAULT_LOGO_CONFIG)
+        if isinstance(saved.get("logo_config"), dict):
+            self.logo_config.update(saved["logo_config"])
+        self._logo_pick_cb = None
 
         root = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
 
@@ -929,7 +1008,7 @@ class KhmerDubApp(App):
             halign="left",
         ))
         btn_preview_sub = Button(
-            text="Preview / Move Sub",
+            text="Preview Sub/Logo",
             size_hint_x=None,
             width=dp(146),
             background_color=get_color_from_hex("#7c3aed"),
@@ -1071,6 +1150,7 @@ class KhmerDubApp(App):
             "keep_alive": True,
             "burn_subtitles": bool(self.burn_sub_cb.active),
             "sub_style": dict(self.sub_style),
+            "logo_config": dict(self.logo_config),
         }
         try:
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
@@ -1126,7 +1206,85 @@ class KhmerDubApp(App):
         except Exception as e:
             self._show_popup("Gallery Picker Error", f"Could not open Gallery/Photos:\n{e}")
 
+    def _open_android_logo_picker(self, on_picked_cb=None):
+        self._logo_pick_cb = on_picked_cb
+        if platform != "android":
+            # Desktop fallback file chooser
+            box = BoxLayout(orientation="vertical", spacing=dp(6))
+            chooser = FileChooserListView(
+                path=os.path.expanduser("~"),
+                filters=["*.png", "*.jpg", "*.jpeg", "*.webp", "*.PNG", "*.JPG", "*.JPEG"],
+            )
+            box.add_widget(chooser)
+            br = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+            bok = Button(text="Select Logo", background_color=get_color_from_hex("#10b981"), bold=True)
+            bcn = Button(text="Cancel", background_color=get_color_from_hex("#475569"))
+            br.add_widget(bok)
+            br.add_widget(bcn)
+            box.add_widget(br)
+            pop = Popup(title="Choose Logo (PNG / Photo)", content=box, size_hint=(0.92, 0.80))
+            def _sel(*_):
+                if chooser.selection and on_picked_cb:
+                    on_picked_cb(chooser.selection[0])
+                pop.dismiss()
+            bok.bind(on_release=_sel)
+            bcn.bind(on_release=pop.dismiss)
+            pop.open()
+            return
+        try:
+            from android import activity
+            from jnius import autoclass
+            if not self._activity_bound:
+                activity.bind(on_activity_result=self._on_android_activity_result)
+                self._activity_bound = True
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            JString = autoclass("java.lang.String")
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("image/*")
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            chooser = Intent.createChooser(intent, JString("Select Logo (PNG / Photo)"))
+            PythonActivity.mActivity.startActivityForResult(chooser, PICK_LOGO_REQUEST_CODE)
+        except Exception as e:
+            self._show_popup("Logo Picker Error", f"Could not open Gallery/Photos:\n{e}")
+
     def _on_android_activity_result(self, request_code, result_code, intent):
+        if request_code == PICK_LOGO_REQUEST_CODE:
+            try:
+                from jnius import autoclass
+                Activity = autoclass("android.app.Activity")
+                if result_code != Activity.RESULT_OK or intent is None:
+                    return
+                uri = intent.getData()
+                if uri is None:
+                    clip = intent.getClipData()
+                    if clip is not None and clip.getItemCount() > 0:
+                        uri = clip.getItemAt(0).getUri()
+                if uri is None:
+                    return
+                self._set_status_threadsafe("Importing logo...")
+                def _logo_worker():
+                    try:
+                        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                        ctx = PythonActivity.mActivity
+                        ldir = _picked_logos_dir(fallback_dir=self.user_data_dir)
+                        lp = _copy_content_uri_to_local(ctx, uri, ldir)
+                        cb = self._logo_pick_cb
+                        def _done(*_):
+                            if cb:
+                                cb(lp)
+                            else:
+                                self.logo_config["path"] = lp
+                                self.logo_config["enabled"] = True
+                                self._save_config()
+                            self._set_status_threadsafe(f"Logo loaded: {os.path.basename(lp)}")
+                        Clock.schedule_once(_done, 0)
+                    except Exception as err:
+                        self._show_popup("Logo Import Error", str(err))
+                threading.Thread(target=_logo_worker, daemon=True).start()
+            except Exception as e:
+                self._show_popup("Logo Error", str(e))
+            return
         if request_code != PICK_VIDEO_REQUEST_CODE:
             return
         try:
@@ -1300,6 +1458,7 @@ class KhmerDubApp(App):
 
         preview_jpg = os.path.join(self.user_data_dir, "preview_frame.jpg")
         st = dict(self.sub_style)
+        lg = dict(self.logo_config)
         try:
             _, dur, cur_t = self.engine.extract_preview_frame(vid, preview_jpg, time_sec=None)
             vw, vh = self.engine.get_video_dimensions(vid)
@@ -1331,6 +1490,14 @@ class KhmerDubApp(App):
             size=(dp(260), dp(46)),
             padding=(dp(8), dp(4)),
         )
+        logo_box = DraggableLogoBox(
+            source=lg["path"] if lg.get("enabled") and lg.get("path") and os.path.isfile(lg["path"]) else "",
+            fit_mode="contain" if hasattr(Image, "fit_mode") else "scale-down",
+            size_hint=(None, None),
+            size=(dp(80), dp(80)),
+            opacity=1.0 if (lg.get("enabled") and lg.get("path") and os.path.isfile(lg["path"])) else 0.0,
+        )
+        stage.add_widget(logo_box)
         stage.add_widget(sub_box)
         stage_wrap.add_widget(stage)
         root.add_widget(stage_wrap)
@@ -1382,8 +1549,41 @@ class KhmerDubApp(App):
             sub_box.center_y = ry + (1.0 - st["pos_y"]) * rh
             info_lbl.text = f"Drag subtitle to move • Size: {int(st['font_size'])} • Pos: ({int(st['pos_x']*100)}%, {int(st['pos_y']*100)}%)"
 
-        stage.bind(size=lambda *_: Clock.schedule_once(_apply_sub_visual, 0))
-        stage.bind(pos=lambda *_: Clock.schedule_once(_apply_sub_visual, 0))
+        def _update_logo_pos():
+            rx, ry, rw, rh = _stage_rect()
+            lx = max(0.02, min(0.98, (logo_box.center_x - rx) / max(1.0, rw)))
+            ly = max(0.02, min(0.98, (ry + rh - logo_box.center_y) / max(1.0, rh)))
+            lg["pos_x"] = round(lx, 3)
+            lg["pos_y"] = round(ly, 3)
+
+        logo_box._on_move_cb = _update_logo_pos
+
+        def _apply_logo_visual(*_):
+            has_lg = bool(lg.get("enabled") and lg.get("path") and os.path.isfile(lg["path"]))
+            if not has_lg:
+                logo_box.opacity = 0.0
+                return
+            rx, ry, rw, rh = _stage_rect()
+            logo_box.opacity = 1.0
+            if logo_box.source != lg["path"]:
+                logo_box.source = lg["path"]
+                logo_box.reload()
+            lw = max(dp(24), rw * float(lg.get("size_frac", 0.16)))
+            tex = logo_box.texture
+            if tex and tex.width > 0 and tex.height > 0:
+                lh = lw * (float(tex.height) / float(tex.width))
+            else:
+                lh = lw
+            logo_box.size = (lw, lh)
+            logo_box.center_x = rx + float(lg.get("pos_x", 0.85)) * rw
+            logo_box.center_y = ry + (1.0 - float(lg.get("pos_y", 0.10))) * rh
+
+        def _apply_all_visual(*_):
+            _apply_sub_visual()
+            _apply_logo_visual()
+
+        stage.bind(size=lambda *_: Clock.schedule_once(_apply_all_visual, 0))
+        stage.bind(pos=lambda *_: Clock.schedule_once(_apply_all_visual, 0))
 
         # Seek slider
         seek_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(6))
@@ -1419,6 +1619,34 @@ class KhmerDubApp(App):
         size_row.add_widget(size_val)
         root.add_widget(size_row)
 
+        # Logo size slider + Pick / Remove buttons
+        logo_row = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(5))
+        logo_row.add_widget(Label(text="Logo", size_hint_x=None, width=dp(38), font_size="11sp"))
+        logo_slider = Slider(min=6, max=45, value=round(float(lg.get("size_frac", 0.16)) * 100), step=1)
+        logo_val = Label(text=f"{int(round(float(lg.get('size_frac', 0.16)) * 100))}%", size_hint_x=None, width=dp(36), font_size="11sp", bold=True)
+
+        def _on_logo_size(_inst, val):
+            lg["size_frac"] = round(float(val) / 100.0, 3)
+            logo_val.text = f"{int(round(val))}%"
+            _apply_logo_visual()
+
+        logo_slider.bind(value=_on_logo_size)
+        btn_pick_lg = Button(text="Pick Logo", size_hint_x=None, width=dp(78), font_size="11sp", background_color=get_color_from_hex("#d97706"), bold=True)
+        btn_rm_lg = Button(text="Clear", size_hint_x=None, width=dp(50), font_size="11sp", background_color=get_color_from_hex("#b91c1c"), bold=True)
+
+        def _on_logo_picked(lp):
+            lg["path"] = lp
+            lg["enabled"] = True
+            Clock.schedule_once(_apply_logo_visual, 0.1)
+
+        btn_pick_lg.bind(on_release=lambda *_: self._open_android_logo_picker(_on_logo_picked))
+        btn_rm_lg.bind(on_release=lambda *_: (lg.__setitem__("enabled", False), lg.__setitem__("path", ""), _apply_logo_visual()))
+        logo_row.add_widget(logo_slider)
+        logo_row.add_widget(logo_val)
+        logo_row.add_widget(btn_pick_lg)
+        logo_row.add_widget(btn_rm_lg)
+        root.add_widget(logo_row)
+
         # Color chips + Center button
         color_row = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(5))
         for label_c, hex_c in [("Yellow", "#FFFF00"), ("White", "#FFFFFF"), ("Cyan", "#00FFFF"), ("Green", "#00FF00")]:
@@ -1443,6 +1671,7 @@ class KhmerDubApp(App):
 
         def _save_and_close(*_):
             self.sub_style = dict(st)
+            self.logo_config = dict(lg)
             self.burn_sub_cb.active = True
             self._save_config()
             self._set_status_threadsafe(
@@ -1459,7 +1688,7 @@ class KhmerDubApp(App):
         root.add_widget(act_row)
 
         popup.open()
-        Clock.schedule_once(_apply_sub_visual, 0.15)
+        Clock.schedule_once(_apply_all_visual, 0.15)
 
     def _start_check_update(self, *_):
         if self.is_busy:
@@ -1768,6 +1997,7 @@ class KhmerDubApp(App):
                         orig_volume=orig_volume,
                         duck_mute_pad=duck_mute_pad,
                         sub_style=dict(self.sub_style),
+                        logo_config=dict(self.logo_config),
                     )
                     if res.get("video"):
                         rendered_mp4s.append(res["video"])

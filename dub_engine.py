@@ -1460,6 +1460,7 @@ class KhmerDubEngine:
         smart_rate_mode=SMART_RATE_MODES[0],
         duck_mute_pad=1.0,
         sub_style=None,
+        logo_config=None,
     ):
         self._check_cancel()
         if edge_tts is None:
@@ -1685,20 +1686,60 @@ class KhmerDubEngine:
 
             self._progress(92, "Merging audio into video")
             self._status("Merging dubbed audio into video...")
-            if burn_subtitles:
+            logo_path = ""
+            if isinstance(logo_config, dict) and logo_config.get("enabled"):
+                cand_lp = str(logo_config.get("path") or "").strip()
+                if cand_lp and os.path.isfile(cand_lp) and os.path.getsize(cand_lp) > 0:
+                    logo_path = cand_lp
+            has_logo = bool(logo_path)
+
+            if burn_subtitles or has_logo:
                 vw, vh = self.get_video_dimensions(video_path)
-                ass_path = os.path.join(work_dir, "styled_sub.ass")
-                self.save_ass(khmer_text, ass_path, width=vw, height=vh, sub_style=sub_style)
-                esc_ass = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-                fonts_dir = (os.environ.get("KHMERDUB_APP_DIR") or os.path.dirname(os.path.abspath(__file__))).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-                cmd_v = [
-                    ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
-                    "-vf", f"subtitles='{esc_ass}':fontsdir='{fonts_dir}'",
-                    "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                    "-c:a", "copy", "-shortest", "-movflags", "+faststart",
-                    out_mp4,
-                ]
+                if burn_subtitles:
+                    ass_path = os.path.join(work_dir, "styled_sub.ass")
+                    self.save_ass(khmer_text, ass_path, width=vw, height=vh, sub_style=sub_style)
+                    esc_ass = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                    fonts_dir = (os.environ.get("KHMERDUB_APP_DIR") or os.path.dirname(os.path.abspath(__file__))).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+                if has_logo:
+                    size_frac = max(0.05, min(0.60, float(logo_config.get("size_frac", 0.16))))
+                    lpx = max(0.0, min(1.0, float(logo_config.get("pos_x", 0.85))))
+                    lpy = max(0.0, min(1.0, float(logo_config.get("pos_y", 0.10))))
+                    logo_w = max(24, int(round(vw * size_frac)))
+                    if logo_w % 2 == 1:
+                        logo_w += 1
+                    cx = int(round(lpx * vw))
+                    cy = int(round(lpy * vh))
+                    ox = f"max(0\\,min(main_w-overlay_w\\,{cx}-overlay_w/2))"
+                    oy = f"max(0\\,min(main_h-overlay_h\\,{cy}-overlay_h/2))"
+                    if burn_subtitles:
+                        fc_v = (
+                            f"[1:v]scale={logo_w}:-2[lg];"
+                            f"[0:v]subtitles='{esc_ass}':fontsdir='{fonts_dir}'[sv];"
+                            f"[sv][lg]overlay=x='{ox}':y='{oy}':format=auto[vout]"
+                        )
+                    else:
+                        fc_v = (
+                            f"[1:v]scale={logo_w}:-2[lg];"
+                            f"[0:v][lg]overlay=x='{ox}':y='{oy}':format=auto[vout]"
+                        )
+                    cmd_v = [
+                        ffmpeg_bin, "-y", "-i", video_path, "-i", logo_path, "-i", out_m4a,
+                        "-filter_complex", fc_v,
+                        "-map", "[vout]", "-map", "2:a:0",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                        "-c:a", "copy", "-shortest", "-movflags", "+faststart",
+                        out_mp4,
+                    ]
+                else:
+                    cmd_v = [
+                        ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
+                        "-vf", f"subtitles='{esc_ass}':fontsdir='{fonts_dir}'",
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                        "-c:a", "copy", "-shortest", "-movflags", "+faststart",
+                        out_mp4,
+                    ]
             else:
                 cmd_v = [
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
