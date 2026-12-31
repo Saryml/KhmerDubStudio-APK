@@ -500,6 +500,29 @@ GITHUB_MAIN_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/m
 GITHUB_ENGINE_URL = "https://raw.githubusercontent.com/Saryml/KhmerDubStudio-APK/main/dub_engine.py"
 
 
+def _restart_android_app():
+    """Cleanly restart the Android app so newly downloaded GitHub Python files load immediately."""
+    if platform != "android":
+        return False
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        System = autoclass("java.lang.System")
+        activity = PythonActivity.mActivity
+        pm = activity.getPackageManager()
+        launch_intent = pm.getLaunchIntentForPackage(activity.getPackageName())
+        if launch_intent is None:
+            return False
+        restart_intent = Intent.makeRestartActivityTask(launch_intent.getComponent())
+        activity.startActivity(restart_intent)
+        activity.finish()
+        System.exit(0)
+        return True
+    except Exception:
+        return False
+
+
 def _picked_videos_dir(fallback_dir=None):
     candidates = []
     if platform == "android":
@@ -1511,12 +1534,16 @@ class KhmerDubApp(App):
 
             Clock.schedule_once(lambda *_: setattr(self.btn_check_update, "disabled", False))
             if updated:
-                self._set_status_threadsafe("Update ready! Restart app to apply.")
-                self._show_popup(
-                    "Update Downloaded",
-                    "Updated from GitHub:\n- " + "\n- ".join(updated)
-                    + "\n\nClose and reopen the app to apply the new version.",
-                )
+                if platform == "android":
+                    self._set_status_threadsafe("Updated! Restarting app...")
+                    Clock.schedule_once(lambda *_: _restart_android_app(), 1.2)
+                else:
+                    self._set_status_threadsafe("Update ready! Restart app to apply.")
+                    self._show_popup(
+                        "Update Downloaded",
+                        "Updated from GitHub:\n- " + "\n- ".join(updated)
+                        + "\n\nClose and reopen the app to apply the new version.",
+                    )
             elif errors:
                 self._set_status_threadsafe("Update check failed.")
                 self._show_popup("Update Error", "\n".join(errors))
