@@ -1054,7 +1054,8 @@ class KhmerDubApp(App):
         batch_row.add_widget(merge_wrap)
         body.add_widget(batch_row)
 
-        # Inline YouTube / Bilibili downloader row (read-only box, Paste overwrites old URL)
+        # Inline YouTube / Bilibili downloader (Label -> Box + Paste -> Download)
+        body.add_widget(self._section_label("Download Video YouTube/Bilibili"))
         dl_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.dl_url_input = TextInput(
             text="",
@@ -1072,25 +1073,26 @@ class KhmerDubApp(App):
         btn_dl_paste = Button(
             text="Paste",
             size_hint_x=None,
-            width=dp(66),
+            width=dp(78),
             font_size="12sp",
             bold=True,
             background_color=get_color_from_hex("#0284c7"),
         )
+        btn_dl_paste.bind(on_release=self._paste_dl_url)
+        dl_row.add_widget(self.dl_url_input)
+        dl_row.add_widget(btn_dl_paste)
+        body.add_widget(dl_row)
+
         self.btn_dl_url = Button(
             text="Download",
-            size_hint_x=None,
-            width=dp(88),
-            font_size="12sp",
+            size_hint_y=None,
+            height=dp(42),
+            font_size="13sp",
             bold=True,
             background_color=get_color_from_hex("#059669"),
         )
-        btn_dl_paste.bind(on_release=self._paste_dl_url)
         self.btn_dl_url.bind(on_release=self._start_download_url_inline)
-        dl_row.add_widget(self.dl_url_input)
-        dl_row.add_widget(btn_dl_paste)
-        dl_row.add_widget(self.btn_dl_url)
-        body.add_widget(dl_row)
+        body.add_widget(self.btn_dl_url)
 
         # 5. Step-by-step progress bar + percentage + status
         prog_wrap = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(52), spacing=dp(2))
