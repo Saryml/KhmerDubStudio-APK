@@ -31,11 +31,6 @@ try:
 except ImportError:
     edge_tts = None
 
-try:
-    import yt_dlp
-except ImportError:
-    yt_dlp = None
-
 # Android gives Python no CA certificates, so load certifi's for BOTH urllib and aiohttp/edge-tts
 try:
     import certifi
@@ -1990,29 +1985,80 @@ class KhmerDubEngine:
             "User-Agent": (
                 "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-            )
+            ),
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
         }
         if headers:
             hdrs.update(headers)
-        req = urllib.request.Request(url, headers=hdrs)
-        downloaded = 0
-        last_pct = -1
         span = max(0.0, prog_end - prog_start)
-        with urllib.request.urlopen(req, timeout=45) as resp, open(dst_path, "wb") as f:
-            total = int(resp.headers.get("Content-Length") or 0)
-            while True:
-                self._check_cancel()
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total > 0:
-                    local_pct = int(downloaded * 100 / total)
-                    if local_pct >= last_pct + 4 or local_pct == 100:
-                        last_pct = local_pct
-                        overall = prog_start + (local_pct / 100.0) * span
-                        self._progress(overall, f"{label}: {local_pct}% ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
+
+        def _direct_get():
+            req = urllib.request.Request(url, headers=hdrs)
+            downloaded = 0
+            last_pct = -1
+            with urllib.request.urlopen(req, timeout=45) as resp, open(dst_path, "wb") as f:
+                total = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    self._check_cancel()
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total > 0:
+                        local_pct = int(downloaded * 100 / total)
+                        if local_pct >= last_pct + 4 or local_pct == 100:
+                            last_pct = local_pct
+                            overall = prog_start + (local_pct / 100.0) * span
+                            self._progress(overall, f"{label}: {local_pct}% ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
+            return downloaded
+
+        def _ranged_get():
+            # Fallback for CDNs (e.g. googlevideo.com) that return 403 on bare GET requests
+            range_step = 4 * 1024 * 1024
+            pos = 0
+            total = 0
+            last_pct = -1
+            with open(dst_path, "wb") as f:
+                while True:
+                    self._check_cancel()
+                    r_hdrs = dict(hdrs)
+                    r_hdrs["Range"] = f"bytes={pos}-{pos + range_step - 1}"
+                    req = urllib.request.Request(url, headers=r_hdrs)
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        cr = resp.headers.get("Content-Range") or ""
+                        if "/" in cr:
+                            try:
+                                total = int(cr.split("/")[-1])
+                            except ValueError:
+                                pass
+                        got = 0
+                        while True:
+                            self._check_cancel()
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            got += len(chunk)
+                        pos += got
+                        if total > 0:
+                            local_pct = min(100, int(pos * 100 / total))
+                            if local_pct >= last_pct + 4 or local_pct == 100:
+                                last_pct = local_pct
+                                overall = prog_start + (local_pct / 100.0) * span
+                                self._progress(overall, f"{label}: {local_pct}% ({pos / 1048576:.1f}/{total / 1048576:.1f} MB)")
+                        if got == 0 or (total > 0 and pos >= total) or got < range_step:
+                            break
+            return pos
+
+        try:
+            downloaded = _direct_get()
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                downloaded = _ranged_get()
+            else:
+                raise
         if downloaded < 1024:
             raise RuntimeError(f"Downloaded stream too small ({downloaded} bytes).")
         return dst_path
@@ -2039,10 +2085,14 @@ class KhmerDubEngine:
         if not bvid and not aid:
             raise ValueError("Invalid Bilibili link. Paste a bilibili.com/video/BV... or b23.tv link.")
 
+        # Anonymous public headers (NO SESSDATA, NO login cookies, NO cache)
+        anon_buvid = f"{uuid.uuid4().hex.upper()}{int(time.time()) % 99999:05d}infoc"
         bili_hdrs = {
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Cookie": f"buvid3={anon_buvid}",
+            "Cache-Control": "no-cache",
         }
         self._progress(5, "Fetching Bilibili video info")
         view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
@@ -2104,16 +2154,6 @@ class KhmerDubEngine:
             self._download_stream_to_file(durl[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
             self._progress(100, "Bilibili download complete")
             return out_mp4, title
-        # Extra fallback: plain fnval=0 without html5 parameter
-        play_plain = self._http_get_json(
-            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0",
-            headers=bili_hdrs,
-        )
-        durl2 = ((play_plain.get("data") or {}).get("durl")) if play_plain.get("code") == 0 else None
-        if durl2 and durl2[0].get("url"):
-            self._download_stream_to_file(durl2[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
-            self._progress(100, "Bilibili download complete")
-            return out_mp4, title
         raise RuntimeError("Could not get a playable Bilibili stream URL.")
 
     def _extract_youtube_id(self, url):
@@ -2138,21 +2178,19 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
-                    "X-YouTube-Client-Name": "28",
-                    "X-YouTube-Client-Version": "1.60.19",
-                    "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip",
+                    "X-YouTube-Client-Name": "101",
+                    "X-YouTube-Client-Version": "0.1",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
                 },
                 {
                     "context": {
                         "client": {
-                            "clientName": "ANDROID_VR",
-                            "clientVersion": "1.60.19",
-                            "deviceMake": "Oculus",
-                            "deviceModel": "Quest 3",
-                            "androidSdkVersion": 32,
-                            "osName": "Android",
-                            "osVersion": "12L",
+                            "clientName": "VISIONOS",
+                            "clientVersion": "0.1",
+                            "deviceMake": "Apple",
+                            "deviceModel": "RealityDevice14,1",
+                            "osName": "visionOS",
+                            "osVersion": "1.3.21O771",
                             "hl": "en",
                             "gl": "US",
                         }
@@ -2165,7 +2203,54 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
+                    "X-YouTube-Client-Name": "3",
+                    "X-YouTube-Client-Version": "20.10.38",
+                    "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "androidSdkVersion": 30,
+                            "osName": "Android",
+                            "osVersion": "11",
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
+                    "X-YouTube-Client-Name": "56",
+                    "X-YouTube-Client-Version": "2.20250312.04.00",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "WEB_EMBEDDED_PLAYER",
+                            "clientVersion": "2.20250312.04.00",
+                            "hl": "en",
+                            "gl": "US",
+                        },
+                        "thirdParty": {
+                            "embedUrl": "https://www.youtube.com/",
+                        },
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
                     "X-YouTube-Client-Name": "5",
                     "X-YouTube-Client-Version": "20.10.4",
                     "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
@@ -2191,19 +2276,20 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
-                    "X-YouTube-Client-Name": "3",
-                    "X-YouTube-Client-Version": "20.10.38",
-                    "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                    "X-YouTube-Client-Name": "28",
+                    "X-YouTube-Client-Version": "1.60.19",
+                    "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip",
                 },
                 {
                     "context": {
                         "client": {
-                            "clientName": "ANDROID",
-                            "clientVersion": "20.10.38",
-                            "androidSdkVersion": 30,
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.60.19",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "androidSdkVersion": 32,
                             "osName": "Android",
-                            "osVersion": "11",
+                            "osVersion": "12L",
                             "hl": "en",
                             "gl": "US",
                         }
@@ -2214,165 +2300,172 @@ class KhmerDubEngine:
                 },
             ),
         ]
-        last_err = None
+        ffmpeg_bin = find_ffmpeg()
+        errors = []
+        visitor_data = ""
         for hdrs, payload in clients:
+            client_name = ((payload.get("context") or {}).get("client") or {}).get("clientName", "CLIENT")
+            stage = "player"
             try:
                 data = json.dumps(payload).encode("utf-8")
+                req_hdrs = {
+                    "Content-Type": "application/json",
+                    "X-YouTube-Client-Name": hdrs.get("X-YouTube-Client-Name", ""),
+                    "X-YouTube-Client-Version": hdrs.get("X-YouTube-Client-Version", ""),
+                    "User-Agent": hdrs.get("User-Agent", ""),
+                }
+                if visitor_data:
+                    req_hdrs["X-Goog-Visitor-Id"] = visitor_data
                 req = urllib.request.Request(
                     api_url,
                     data=data,
-                    headers=hdrs,
+                    headers=req_hdrs,
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     info = json.loads(resp.read().decode("utf-8", errors="replace"))
+                vd = (info.get("responseContext") or {}).get("visitorData")
+                if vd:
+                    visitor_data = vd
                 play_status = (info.get("playabilityStatus") or {}).get("status")
                 if play_status != "OK":
                     reason = (info.get("playabilityStatus") or {}).get("reason") or play_status
-                    last_err = f"YouTube unavailable: {reason}"
+                    errors.append(f"[{client_name}/player] {reason}")
                     continue
                 sd = info.get("streamingData") or {}
+                title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
+                safe_name = self._sanitize_dl_filename(title, fallback=f"youtube_{vid}")
+                out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
+                dl_hdrs = {
+                    "User-Agent": hdrs.get("User-Agent", ""),
+                    "Accept": "*/*",
+                    "Accept-Encoding": "identity",
+                }
+                if visitor_data:
+                    dl_hdrs["X-Goog-Visitor-Id"] = visitor_data
+
+                # 1. Try progressive MP4 (single combined video+audio stream)
                 formats = sd.get("formats") or []
                 mp4_fmts = [
                     f for f in formats
                     if f.get("url") and "video/mp4" in str(f.get("mimeType") or "").lower()
                 ]
-                if not mp4_fmts:
-                    last_err = "No direct MP4 stream found (YouTube may require yt-dlp for this video)."
-                    continue
-                # Pick highest progressive MP4 <= 720p
-                mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
-                stream_url = mp4_fmts[0]["url"]
-                title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
-                safe_name = self._sanitize_dl_filename(title, fallback=f"youtube_{vid}")
-                out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
-                self._download_stream_to_file(stream_url, out_mp4, prog_start=12, prog_end=98, label="YouTube MP4")
-                self._progress(100, "YouTube download complete")
-                return out_mp4, title
+                if mp4_fmts:
+                    stage = "stream"
+                    mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
+                    stream_url = mp4_fmts[0]["url"]
+                    try:
+                        self._download_stream_to_file(
+                            stream_url, out_mp4, headers=dl_hdrs, prog_start=12, prog_end=98, label="YouTube MP4"
+                        )
+                        self._progress(100, "YouTube download complete")
+                        return out_mp4, title
+                    except InterruptedError:
+                        raise
+                    except Exception as e_prog:
+                        errors.append(f"[{client_name}/prog] {e_prog}")
+
+                # 2. Fallback: adaptiveFormats (separate MP4 video + M4A audio) muxed via bundled FFmpeg
+                adaptive = sd.get("adaptiveFormats") or []
+                if ffmpeg_bin and adaptive:
+                    v_fmts = [
+                        f for f in adaptive
+                        if f.get("url") and "video/mp4" in str(f.get("mimeType") or "").lower()
+                    ]
+                    a_fmts = [
+                        f for f in adaptive
+                        if f.get("url") and "audio/mp4" in str(f.get("mimeType") or "").lower()
+                    ]
+                    if v_fmts and a_fmts:
+                        v_fmts.sort(
+                            key=lambda x: (
+                                0 if "avc1" in str(x.get("mimeType") or "").lower() else 1,
+                                0 if int(x.get("height") or 0) <= 720 else 1,
+                                -int(x.get("height") or 0),
+                                -int(x.get("bitrate") or x.get("averageBitrate") or 0),
+                            )
+                        )
+                        a_fmts.sort(
+                            key=lambda x: int(x.get("bitrate") or x.get("averageBitrate") or 0),
+                            reverse=True,
+                        )
+                        v_url = v_fmts[0]["url"]
+                        a_url = a_fmts[0]["url"]
+                        uid = uuid.uuid4().hex[:6]
+                        tmp_v = os.path.join(out_dir, f".yt_v_{uid}.mp4")
+                        tmp_a = os.path.join(out_dir, f".yt_a_{uid}.m4a")
+                        stage = "stream"
+                        try:
+                            self._download_stream_to_file(
+                                v_url, tmp_v, headers=dl_hdrs, prog_start=12, prog_end=68, label="YouTube Video"
+                            )
+                            self._download_stream_to_file(
+                                a_url, tmp_a, headers=dl_hdrs, prog_start=68, prog_end=90, label="YouTube Audio"
+                            )
+                            self._progress(92, "Muxing YouTube MP4")
+                            res = subprocess.run(
+                                [ffmpeg_bin, "-y", "-i", tmp_v, "-i", tmp_a, "-c", "copy", "-movflags", "+faststart", out_mp4],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                            )
+                            if res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                                self._progress(100, "YouTube download complete")
+                                return out_mp4, title
+                            errors.append(f"[{client_name}/mux] {res.stderr.decode('utf-8', errors='replace')[-160:]}")
+                        except InterruptedError:
+                            raise
+                        except Exception as e_ad:
+                            errors.append(f"[{client_name}/adaptive] {e_ad}")
+                        finally:
+                            for tp in (tmp_v, tmp_a):
+                                if os.path.exists(tp):
+                                    try:
+                                        os.remove(tp)
+                                    except OSError:
+                                        pass
+
+                # 3. Fallback: HLS manifest via bundled FFmpeg
+                hls_url = sd.get("hlsManifestUrl")
+                if ffmpeg_bin and hls_url:
+                    stage = "hls"
+                    self._progress(20, f"Downloading YouTube HLS ({client_name})")
+                    cmd_hls = [
+                        ffmpeg_bin, "-y",
+                        "-user_agent", dl_hdrs.get("User-Agent", ""),
+                        "-i", hls_url,
+                        "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                        "-movflags", "+faststart",
+                        out_mp4,
+                    ]
+                    res_hls = subprocess.run(cmd_hls, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+                    if res_hls.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                        self._progress(100, "YouTube download complete")
+                        return out_mp4, title
+                    errors.append(f"[{client_name}/hls] FFmpeg failed")
+
+                if not mp4_fmts and not (ffmpeg_bin and adaptive) and not (ffmpeg_bin and hls_url):
+                    has_cipher = any(f.get("signatureCipher") or f.get("cipher") for f in (formats + adaptive))
+                    if has_cipher:
+                        errors.append(f"[{client_name}] encrypted URLs (signatureCipher)")
+                    else:
+                        errors.append(f"[{client_name}] no usable MP4 stream")
             except InterruptedError:
                 raise
             except Exception as e:
-                last_err = str(e)
-        raise RuntimeError(last_err or "Could not download this YouTube video (requires yt-dlp).")
+                errors.append(f"[{client_name}/{stage}] {e}")
 
-    def _download_with_ytdlp(self, url, out_dir):
-        if yt_dlp is None:
-            raise RuntimeError("yt-dlp is not bundled in this APK yet. Rebuild with yt-dlp in buildozer.spec.")
-
-        os.makedirs(out_dir, exist_ok=True)
-        ffmpeg_bin = find_ffmpeg()
-        last_pct = [-1]
-
-        def _hook(d):
-            self._check_cancel()
-            status = d.get("status")
-            if status == "downloading":
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                done = d.get("downloaded_bytes") or 0
-                if total > 0:
-                    pct = int(done * 100 / total)
-                    if pct >= last_pct[0] + 4 or pct == 100:
-                        last_pct[0] = pct
-                        scaled = min(92.0, pct * 0.90)
-                        self._progress(scaled, f"Downloading (yt-dlp): {pct}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)")
-            elif status == "finished":
-                self._progress(94, "Merging MP4 (FFmpeg)")
-
-        class _SilentLogger:
-            def debug(self, _msg):
-                pass
-            def info(self, _msg):
-                pass
-            def warning(self, _msg):
-                pass
-            def error(self, _msg):
-                pass
-
-        ydl_opts = {
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best",
-            "outtmpl": os.path.join(out_dir, "%(title).64s.%(ext)s"),
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-            "no_color": True,
-            "logtostderr": False,
-            "logger": _SilentLogger(),
-            "retries": 3,
-            "fragment_retries": 3,
-            "socket_timeout": 30,
-            "restrictfilenames": False,
-            "windowsfilenames": True,
-            "progress_hooks": [_hook],
-        }
-        if ffmpeg_bin:
-            ydl_opts["ffmpeg_location"] = ffmpeg_bin
-        low_u = (url or "").lower()
-        if "bilibili.tv" in low_u:
-            ydl_opts["http_headers"] = {
-                "Referer": "https://www.bilibili.tv/",
-                "Origin": "https://www.bilibili.tv",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            }
-        elif "bilibili" in low_u or "b23.tv" in low_u:
-            ydl_opts["http_headers"] = {
-                "Referer": "https://www.bilibili.com/",
-                "Origin": "https://www.bilibili.com",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            }
-
-        self._progress(5, "Fetching video info (yt-dlp)")
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            title = (info or {}).get("title") or "video"
-            filepath = ydl.prepare_filename(info)
-            base_no_ext = os.path.splitext(filepath)[0]
-            mp4_cand = base_no_ext + ".mp4"
-            if os.path.isfile(mp4_cand) and os.path.getsize(mp4_cand) > 1024:
-                final_path = mp4_cand
-            elif os.path.isfile(filepath) and os.path.getsize(filepath) > 1024:
-                final_path = filepath
-            else:
-                # Fallback: pick newest mp4 in out_dir
-                cands = [
-                    os.path.join(out_dir, fn)
-                    for fn in os.listdir(out_dir)
-                    if fn.lower().endswith(".mp4") and os.path.getsize(os.path.join(out_dir, fn)) > 1024
-                ]
-                if not cands:
-                    raise RuntimeError("yt-dlp finished but no MP4 file was created.")
-                final_path = max(cands, key=os.path.getmtime)
-
-        self._progress(100, "Download complete (yt-dlp)")
-        return final_path, title
+        detail = "\n".join(errors[-5:]) if errors else "No working YouTube client found."
+        raise RuntimeError(f"YouTube download failed (PO Token / 403):\n{detail}")
 
     def download_video_url(self, url, out_dir):
-        """Download a video MP4 from YouTube, Bilibili, or other supported sites (yt-dlp preferred)."""
+        """Download a video MP4 from YouTube or Bilibili without external pip libraries."""
         self._check_cancel()
         clean_url = (url or "").strip()
         if not clean_url:
             raise ValueError("Please paste a YouTube or Bilibili video URL.")
         os.makedirs(out_dir, exist_ok=True)
         low = clean_url.lower()
-        # Bilibili: fast cookie-free/no-SESSDATA downloader first, yt-dlp fallback
         if "bilibili.com" in low or "b23.tv" in low or re.match(r"^BV[0-9A-Za-z]{10}$", clean_url):
-            try:
-                return self._download_bilibili(clean_url, out_dir)
-            except InterruptedError:
-                raise
-            except Exception as bili_err:
-                if yt_dlp is not None:
-                    try:
-                        return self._download_with_ytdlp(clean_url, out_dir)
-                    except InterruptedError:
-                        raise
-                    except Exception as ytdlp_err:
-                        raise RuntimeError(f"Bilibili direct: {bili_err}\nyt-dlp fallback: {ytdlp_err}")
-                raise
-        # YouTube (and any other supported link): yt-dlp first when bundled in APK
-        if yt_dlp is not None:
-            return self._download_with_ytdlp(clean_url, out_dir)
+            return self._download_bilibili(clean_url, out_dir)
         if "youtube.com" in low or "youtu.be" in low or re.match(r"^[A-Za-z0-9_-]{11}$", clean_url):
             return self._download_youtube(clean_url, out_dir)
-        raise ValueError("Unsupported URL or yt-dlp not installed. Rebuild APK with yt-dlp in buildozer.spec.")
+        raise ValueError("Unsupported URL. Paste a YouTube or Bilibili video link.")
