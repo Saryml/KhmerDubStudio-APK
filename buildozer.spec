@@ -6,9 +6,9 @@ package.domain = com.khmerdub
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf,so
-version = 1.1.3
+version = 1.1.4
 
-requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,tabulate,typing_extensions,pyjnius
+requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,tabulate,typing_extensions,pyjnius,yt-dlp
 
 orientation = portrait
 fullscreen = 0
