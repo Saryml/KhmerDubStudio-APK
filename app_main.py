@@ -565,37 +565,35 @@ def _copy_content_uri_to_local(context, uri, out_dir):
     if in_stream is None:
         raise RuntimeError("Could not open selected video stream.")
 
+    BufferedInputStream = autoclass("java.io.BufferedInputStream")
     FileOutputStream = autoclass("java.io.FileOutputStream")
-    fos = FileOutputStream(dst_path)
-    try:
-        copied = False
-        try:
-            in_ch = in_stream.getChannel()
-            out_ch = fos.getChannel()
-            size = in_ch.size()
-            pos = 0
-            while pos < size:
-                n = in_ch.transferTo(pos, min(4 * 1024 * 1024, size - pos), out_ch)
-                if n <= 0:
-                    break
-                pos += n
-            copied = pos > 0
-        except Exception:
-            copied = False
+    JArray = autoclass("java.lang.reflect.Array")
+    JByte = autoclass("java.lang.Byte")
 
-        if not copied:
-            # Universal fallback for Google Photos / cloud provider streams without FileChannel
-            # Native Java byte[] buffer works on all pyjnius versions with zero copy overhead
-            JArray = autoclass("java.lang.reflect.Array")
-            JByte = autoclass("java.lang.Byte")
-            buf = JArray.newInstance(JByte.TYPE, 65536)
-            while True:
-                n = in_stream.read(buf)
-                if n is None or n <= 0:
-                    break
-                fos.write(buf, 0, n)
+    bis = BufferedInputStream(in_stream, 65536)
+    fos = FileOutputStream(dst_path)
+    buf = JArray.newInstance(JByte.TYPE, 65536)
+    total_bytes = 0
+    try:
+        # Reliable full-stream copy until EOF (-1) for Gallery, MediaStore, and Google Photos
+        while True:
+            n = bis.read(buf)
+            if n is None or n < 0:
+                break
+            if n == 0:
+                continue
+            fos.write(buf, 0, n)
+            total_bytes += n
         fos.flush()
+        try:
+            fos.getFD().sync()
+        except Exception:
+            pass
     finally:
+        try:
+            bis.close()
+        except Exception:
+            pass
         try:
             in_stream.close()
         except Exception:
@@ -605,8 +603,8 @@ def _copy_content_uri_to_local(context, uri, out_dir):
         except Exception:
             pass
 
-    if not os.path.isfile(dst_path) or os.path.getsize(dst_path) == 0:
-        raise RuntimeError("Copied video file is empty.")
+    if total_bytes < 1024 or not os.path.isfile(dst_path) or os.path.getsize(dst_path) < 1024:
+        raise RuntimeError(f"Copied video is invalid/incomplete ({total_bytes} bytes).")
     return dst_path
 
 
