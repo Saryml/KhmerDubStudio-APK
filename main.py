@@ -1045,63 +1045,10 @@ class KhmerDubApp(App):
         self._set_status_threadsafe("Cleared video queue.")
 
     def _open_file_picker(self, *_):
-        if platform != "android":
-            self._show_file_picker_popup()
-            return
-
-        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(12))
-        box.add_widget(Label(
-            text="Choose where to pick video(s):",
-            size_hint_y=None,
-            height=dp(28),
-            font_size="13sp",
-            color=get_color_from_hex("#cbd5e1"),
-        ))
-        btn_gallery = Button(
-            text="Gallery / Photos / Google Photos",
-            size_hint_y=None,
-            height=dp(48),
-            background_color=get_color_from_hex("#10b981"),
-            bold=True,
-        )
-        btn_files = Button(
-            text="Folder Browser (/sdcard)",
-            size_hint_y=None,
-            height=dp(46),
-            background_color=get_color_from_hex("#0284c7"),
-            bold=True,
-        )
-        btn_cancel = Button(
-            text="Cancel",
-            size_hint_y=None,
-            height=dp(40),
-            background_color=get_color_from_hex("#475569"),
-        )
-        box.add_widget(btn_gallery)
-        box.add_widget(btn_files)
-        box.add_widget(btn_cancel)
-        chooser_popup = Popup(title="Add Video(s)", content=box, size_hint=(0.90, 0.42))
-
-        def _pick_gallery(*_):
-            chooser_popup.dismiss()
+        if platform == "android":
             self._open_android_gallery_picker()
-
-        def _pick_folder(*_):
-            chooser_popup.dismiss()
-            if not _has_media_permission():
-                self._set_status_threadsafe("Requesting video permission...")
-                def _after_perm(granted):
-                    if not granted:
-                        self._set_status_threadsafe("Please allow video permission in Android Settings.")
-                    self._show_file_picker_popup()
-                _request_android_permissions(callback=_after_perm)
-                return
-            self._show_file_picker_popup()
-
-        btn_gallery.bind(on_release=_pick_gallery)
-        btn_files.bind(on_release=_pick_folder)
-        btn_cancel.bind(on_release=chooser_popup.dismiss)
-        chooser_popup.open()
+            return
+        self._show_file_picker_popup()
 
     def _open_android_gallery_picker(self):
         try:
