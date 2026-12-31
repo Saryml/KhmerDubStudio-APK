@@ -2089,11 +2089,40 @@ class KhmerDubEngine:
         bili_hdrs = {
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
+        # Fetch real anonymous buvid3/buvid4 from Bilibili public spi endpoint to avoid HTTP 412 (NO login / NO SESSDATA)
+        try:
+            spi = self._http_get_json("https://api.bilibili.com/x/frontend/finger/spi", headers=bili_hdrs, timeout=15)
+            spi_data = (spi.get("data") or {}) if spi.get("code") == 0 else {}
+            b3 = spi_data.get("b_3")
+            b4 = spi_data.get("b_4")
+            if b3:
+                bili_hdrs["Cookie"] = f"buvid3={b3}" + (f"; buvid4={b4}" if b4 else "")
+        except Exception:
+            pass
+
         self._progress(5, "Fetching Bilibili video info")
         view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
-        info = self._http_get_json(f"https://api.bilibili.com/x/web-interface/view?{view_q}", headers=bili_hdrs)
+        try:
+            info = self._http_get_json(f"https://api.bilibili.com/x/web-interface/view?{view_q}", headers=bili_hdrs)
+        except urllib.error.HTTPError as e412:
+            if e412.code == 412:
+                # Retry once with anonymous Set-Cookie from bilibili.com homepage (still NO login / NO SESSDATA)
+                import http.cookiejar
+                cj = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+                req_hp = urllib.request.Request("https://www.bilibili.com/", headers={"User-Agent": bili_hdrs["User-Agent"]})
+                with opener.open(req_hp, timeout=15):
+                    pass
+                cookie_pairs = [f"{c.name}={c.value}" for c in cj]
+                if cookie_pairs:
+                    bili_hdrs["Cookie"] = "; ".join(cookie_pairs)
+                info = self._http_get_json(f"https://api.bilibili.com/x/web-interface/view?{view_q}", headers=bili_hdrs)
+            else:
+                raise
         if info.get("code") != 0 or not info.get("data"):
             raise RuntimeError(f"Bilibili info error: {info.get('message') or 'Video unavailable'}")
         data = info["data"]
