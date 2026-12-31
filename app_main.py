@@ -745,18 +745,18 @@ class KhmerDubApp(App):
         root.add_widget(scroll)
 
         # 1. Multi-Video Queue card
-        body.add_widget(self._section_label("1. Video Files Queue (.mp4 / .mov / .mkv)"))
+        body.add_widget(self._section_label("១. បញ្ជីវីដេអូ (.mp4 / .mov / .mkv)"))
         vid_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.video_input = TextInput(
             text="",
-            hint_text="Tap + Add Videos to select 1 or many...",
+            hint_text="ចុច + បន្ថែម ដើម្បីជ្រើសរើសវីដេអូ...",
             multiline=False,
             background_color=get_color_from_hex("#0b1120"),
             foreground_color=get_color_from_hex("#f8fafc"),
             cursor_color=get_color_from_hex("#38bdf8"),
         )
         btn_browse = Button(
-            text="+ Add",
+            text="+ បន្ថែម",
             size_hint_x=None,
             width=dp(78),
             background_color=get_color_from_hex("#10b981"),
@@ -764,7 +764,7 @@ class KhmerDubApp(App):
             bold=True,
         )
         btn_clear_vids = Button(
-            text="Clear",
+            text="លុបចេញ",
             size_hint_x=None,
             width=dp(64),
             background_color=get_color_from_hex("#b91c1c"),
@@ -780,7 +780,7 @@ class KhmerDubApp(App):
 
         self.video_queue_box = TextInput(
             text="",
-            hint_text="Queue: 0 video(s)",
+            hint_text="បញ្ជី: 0 វីដេអូ",
             readonly=True,
             multiline=True,
             size_hint_y=None,
@@ -792,7 +792,7 @@ class KhmerDubApp(App):
         body.add_widget(self.video_queue_box)
 
         # 1B. Offline Whisper.cpp (No API Key) vs Gemini Transcribe
-        body.add_widget(self._section_label("1B. Transcribe Engine (Offline Whisper = No API Key)"))
+        body.add_widget(self._section_label("២. ម៉ាស៊ីនបំប្លែងសំឡេង (Whisper ក្រៅបណ្ដាញ = មិនបាច់ Key)"))
         init_tr_eng = saved.get("transcribe_engine", TRANSCRIBE_ENGINES[0])
         if init_tr_eng not in TRANSCRIBE_ENGINES:
             init_tr_eng = TRANSCRIBE_ENGINES[0]
@@ -828,7 +828,7 @@ class KhmerDubApp(App):
             color=(1, 1, 1, 1),
         )
         btn_dl_model = Button(
-            text="Download Model",
+            text="ទាញយកម៉ូដែល",
             size_hint_x=None,
             width=dp(120),
             background_color=get_color_from_hex("#059669"),
@@ -850,7 +850,7 @@ class KhmerDubApp(App):
         key_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.api_key_input = TextInput(
             text=saved.get("api_key", ""),
-            hint_text="Tap Paste + Save",
+            hint_text="ចុច បិទភ្ជាប់+រក្សាទុក",
             multiline=False,
             password=True,
             readonly=True,
@@ -863,7 +863,7 @@ class KhmerDubApp(App):
             disabled_foreground_color=get_color_from_hex("#f8fafc"),
         )
         btn_paste_save = Button(
-            text="Paste + Save",
+            text="បិទភ្ជាប់+រក្សាទុក",
             size_hint_x=None,
             width=dp(116),
             background_color=get_color_from_hex("#0284c7"),
@@ -876,7 +876,7 @@ class KhmerDubApp(App):
         body.add_widget(key_row)
 
         # 3. Translation & Voice options
-        body.add_widget(self._section_label("3. Translate & Voice Options"))
+        body.add_widget(self._section_label("៣. ជម្រើសបកប្រែ និងកាត់វីដេអូ"))
         init_engine = saved.get("engine", TRANSLATION_ENGINES[0])
         if init_engine not in TRANSLATION_ENGINES:
             init_engine = TRANSLATION_ENGINES[0]
@@ -907,7 +907,7 @@ class KhmerDubApp(App):
             color=(1, 1, 1, 1),
         )
         self.btn_split_now = Button(
-            text="Split Now",
+            text="កាត់ឥឡូវ",
             size_hint_x=None,
             width=dp(96),
             background_color=get_color_from_hex("#d97706"),
@@ -923,13 +923,13 @@ class KhmerDubApp(App):
         self.burn_sub_cb = CheckBox(active=bool(saved.get("burn_subtitles", False)), size_hint_x=None, width=dp(34))
         burn_row.add_widget(self.burn_sub_cb)
         burn_row.add_widget(Label(
-            text="Burn Khmer Subtitles",
+            text="ដាក់អក្សររត់ខ្មែរ",
             font_size="12sp",
             color=get_color_from_hex("#cbd5e1"),
             halign="left",
         ))
         btn_preview_sub = Button(
-            text="Preview / Move Sub",
+            text="មើល & រំកិលអក្សរ",
             size_hint_x=None,
             width=dp(146),
             background_color=get_color_from_hex("#7c3aed"),
@@ -945,14 +945,14 @@ class KhmerDubApp(App):
         # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         self.btn_auto_batch = Button(
-            text="START (all video)",
+            text="ចាប់ផ្ដើម (គ្រប់វីដេអូ)",
             background_color=get_color_from_hex("#0d9488"),
             bold=True,
         )
         self.btn_auto_batch.bind(on_release=self._start_auto_batch)
 
         self.btn_stop = Button(
-            text="Stop",
+            text="បញ្ឈប់",
             size_hint_x=None,
             width=dp(72),
             background_color=get_color_from_hex("#b91c1c"),
@@ -965,7 +965,7 @@ class KhmerDubApp(App):
         self.merge_all_cb = CheckBox(active=bool(saved.get("merge_all", False)), size_hint_x=None, width=dp(32))
         merge_wrap.add_widget(self.merge_all_cb)
         merge_wrap.add_widget(Label(
-            text="Merge All",
+            text="បញ្ចូលគ្នា",
             font_size="12sp",
             color=get_color_from_hex("#c4b5fd"),
             halign="left",
@@ -995,14 +995,14 @@ class KhmerDubApp(App):
 
         status_row = BoxLayout(size_hint_y=None, height=dp(28), spacing=dp(6))
         self.status_label = Label(
-            text="Ready.",
+            text="រួចរាល់។",
             font_size="12sp",
             color=get_color_from_hex("#38bdf8"),
             halign="left",
             valign="middle",
         )
         self.btn_check_update = Button(
-            text="Check Update",
+            text="ពិនិត្យអាប់ដេត",
             size_hint_x=None,
             width=dp(106),
             font_size="11sp",
@@ -1048,11 +1048,11 @@ class KhmerDubApp(App):
             raw = ""
         new_key = str(raw).strip().strip('"').strip("'").replace("\r", "").replace("\n", "")
         if not new_key:
-            self._set_status_threadsafe("Clipboard is empty — nothing pasted.")
+            self._set_status_threadsafe("គ្មានអត្ថបទនៅក្នុង Clipboard ទេ។")
             return
         self.api_key_input.text = new_key
         if self._save_config():
-            self._set_status_threadsafe("API Key pasted & saved!")
+            self._set_status_threadsafe("បានបិទភ្ជាប់ និងរក្សាទុក Key!")
 
     def _save_config(self):
         data = {
@@ -1076,7 +1076,7 @@ class KhmerDubApp(App):
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
             with open(self.config_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-            self._set_status_threadsafe("Settings saved.")
+            self._set_status_threadsafe("បានរក្សាទុកការកំណត់។")
             return True
         except Exception as e:
             self._show_popup("Save Error", f"Failed to save config: {e}")
@@ -1085,17 +1085,17 @@ class KhmerDubApp(App):
     def _refresh_video_queue_ui(self):
         if not self.video_paths:
             self.video_queue_box.text = ""
-            self.video_queue_box.hint_text = "Queue: 0 video(s)"
+            self.video_queue_box.hint_text = "បញ្ជី: 0 វីដេអូ"
             return
         lines = [f"{i}. {os.path.basename(p)}" for i, p in enumerate(self.video_paths, start=1)]
-        self.video_queue_box.text = f"Queue: {len(self.video_paths)} video(s)\n" + "\n".join(lines)
+        self.video_queue_box.text = f"បញ្ជី: {len(self.video_paths)} វីដេអូ\n" + "\n".join(lines)
 
     def _clear_video_queue(self, *_):
         self.video_paths = []
         self.video_path = ""
         self.video_input.text = ""
         self._refresh_video_queue_ui()
-        self._set_status_threadsafe("Cleared video queue.")
+        self._set_status_threadsafe("បានលុបបញ្ជីវីដេអូ។")
 
     def _open_file_picker(self, *_):
         if platform == "android":
@@ -1194,13 +1194,13 @@ class KhmerDubApp(App):
         box.add_widget(chooser)
 
         btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        btn_ok = Button(text="Add Selected", background_color=get_color_from_hex("#10b981"), bold=True)
-        btn_cancel = Button(text="Cancel", background_color=get_color_from_hex("#475569"))
+        btn_ok = Button(text="បន្ថែមវីដេអូ", background_color=get_color_from_hex("#10b981"), bold=True)
+        btn_cancel = Button(text="បោះបង់", background_color=get_color_from_hex("#475569"))
         btn_row.add_widget(btn_ok)
         btn_row.add_widget(btn_cancel)
         box.add_widget(btn_row)
 
-        popup = Popup(title="Select 1 or More Videos", content=box, size_hint=(0.95, 0.85))
+        popup = Popup(title="ជ្រើសរើសវីដេអូ ១ ឬច្រើន", content=box, size_hint=(0.95, 0.85))
 
         def _pick(*_):
             if chooser.selection:
@@ -1273,14 +1273,14 @@ class KhmerDubApp(App):
             popup = Popup(title=str(title), content=box, size_hint=(0.92, 0.58))
             if video_uri and platform == "android":
                 btn_play = Button(
-                    text="Watch Video",
+                    text="មើលវីដេអូ",
                     background_color=get_color_from_hex("#10b981"),
                     bold=True,
                 )
                 btn_play.bind(on_release=lambda *_: _open_video_uri(video_uri))
                 btn_row.add_widget(btn_play)
             btn_ok = Button(
-                text="OK",
+                text="យល់ព្រម",
                 background_color=get_color_from_hex("#3b82f6"),
                 bold=True,
             )
@@ -1320,7 +1320,7 @@ class KhmerDubApp(App):
         )
         stage.add_widget(img_widget)
 
-        sample_text = "Subtitle Preview (Khmer)"
+        sample_text = "ឧទាហរណ៍អក្សររត់ខ្មែរ"
         sub_box = DraggableSubtitleBox(
             text=sample_text,
             color=get_color_from_hex(st.get("color_hex", "#FFFF00")),
@@ -1387,9 +1387,9 @@ class KhmerDubApp(App):
 
         # Seek slider
         seek_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(6))
-        seek_row.add_widget(Label(text="Frame", size_hint_x=None, width=dp(44), font_size="11sp"))
+        seek_row.add_widget(Label(text="ឈុត", size_hint_x=None, width=dp(44), font_size="11sp"))
         seek_slider = Slider(min=0.0, max=max(1.0, dur), value=min(cur_t, max(1.0, dur)))
-        btn_refresh = Button(text="Load", size_hint_x=None, width=dp(58), font_size="11sp", background_color=get_color_from_hex("#0284c7"))
+        btn_refresh = Button(text="បង្ហាញ", size_hint_x=None, width=dp(58), font_size="11sp", background_color=get_color_from_hex("#0284c7"))
 
         def _refresh_frame(*_):
             try:
@@ -1405,7 +1405,7 @@ class KhmerDubApp(App):
 
         # Size slider
         size_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(6))
-        size_row.add_widget(Label(text="Size", size_hint_x=None, width=dp(44), font_size="11sp"))
+        size_row.add_widget(Label(text="ទំហំ", size_hint_x=None, width=dp(44), font_size="11sp"))
         size_slider = Slider(min=12, max=48, value=float(st["font_size"]), step=1)
         size_val = Label(text=str(int(st["font_size"])), size_hint_x=None, width=dp(34), font_size="12sp", bold=True)
 
@@ -1421,7 +1421,7 @@ class KhmerDubApp(App):
 
         # Color chips + Center button
         color_row = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(5))
-        for label_c, hex_c in [("Yellow", "#FFFF00"), ("White", "#FFFFFF"), ("Cyan", "#00FFFF"), ("Green", "#00FF00")]:
+        for label_c, hex_c in [("លឿង", "#FFFF00"), ("ស", "#FFFFFF"), ("ផ្ទៃមេឃ", "#00FFFF"), ("បៃតង", "#00FF00")]:
             bc = Button(
                 text=label_c,
                 font_size="11sp",
@@ -1432,14 +1432,14 @@ class KhmerDubApp(App):
             bc.bind(on_release=lambda _b, hc=hex_c: (st.__setitem__("color_hex", hc), _apply_sub_visual()))
             color_row.add_widget(bc)
 
-        btn_center = Button(text="Center X", font_size="11sp", background_color=get_color_from_hex("#475569"), bold=True)
+        btn_center = Button(text="កណ្ដាល", font_size="11sp", background_color=get_color_from_hex("#475569"), bold=True)
         btn_center.bind(on_release=lambda *_: (st.__setitem__("pos_x", 0.5), _apply_sub_visual()))
         color_row.add_widget(btn_center)
         root.add_widget(color_row)
 
         # Save / Close buttons
         act_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
-        popup = Popup(title="Preview Video & Move/Resize Subtitles", content=root, size_hint=(0.96, 0.90))
+        popup = Popup(title="មើលវីដេអូ និងរំកិល/ពង្រីកអក្សរ", content=root, size_hint=(0.96, 0.90))
 
         def _save_and_close(*_):
             self.sub_style = dict(st)
@@ -1450,8 +1450,8 @@ class KhmerDubApp(App):
             )
             popup.dismiss()
 
-        btn_save = Button(text="Save & Enable Burn", background_color=get_color_from_hex("#10b981"), bold=True)
-        btn_close = Button(text="Cancel", size_hint_x=None, width=dp(90), background_color=get_color_from_hex("#475569"))
+        btn_save = Button(text="រក្សាទុក & បើកអក្សរ", background_color=get_color_from_hex("#10b981"), bold=True)
+        btn_close = Button(text="បោះបង់", size_hint_x=None, width=dp(90), background_color=get_color_from_hex("#475569"))
         btn_save.bind(on_release=_save_and_close)
         btn_close.bind(on_release=popup.dismiss)
         act_row.add_widget(btn_save)
@@ -1463,10 +1463,10 @@ class KhmerDubApp(App):
 
     def _start_check_update(self, *_):
         if self.is_busy:
-            self._set_status_threadsafe("Wait for current task to finish first.")
+            self._set_status_threadsafe("សូមរង់ចាំឱ្យការងារបច្ចុប្បន្នចប់សិន។")
             return
         self.btn_check_update.disabled = True
-        self._set_status_threadsafe("Checking GitHub for updates...")
+        self._set_status_threadsafe("កំពុងពិនិត្យអាប់ដេតពី GitHub...")
 
         def _worker():
             import ssl
@@ -1494,7 +1494,7 @@ class KhmerDubApp(App):
 
             if not remote_dir:
                 Clock.schedule_once(lambda *_: setattr(self.btn_check_update, "disabled", False))
-                self._show_popup("Update Error", "Could not create writable folder for updates.")
+                self._show_popup("កំហុសអាប់ដេត", "Could not create writable folder for updates.")
                 return
 
             for fname, url in (("dub_engine.py", GITHUB_ENGINE_URL), ("app_main.py", GITHUB_MAIN_URL)):
@@ -1535,7 +1535,7 @@ class KhmerDubApp(App):
             Clock.schedule_once(lambda *_: setattr(self.btn_check_update, "disabled", False))
             if updated:
                 if platform == "android":
-                    self._set_status_threadsafe("Updated! Restarting app...")
+                    self._set_status_threadsafe("អាប់ដេតរួចរាល់! កំពុងបើកកម្មវិធីឡើងវិញ...")
                     Clock.schedule_once(lambda *_: _restart_android_app(), 1.2)
                 else:
                     self._set_status_threadsafe("Update ready! Restart app to apply.")
@@ -1545,17 +1545,17 @@ class KhmerDubApp(App):
                         + "\n\nClose and reopen the app to apply the new version.",
                     )
             elif errors:
-                self._set_status_threadsafe("Update check failed.")
-                self._show_popup("Update Error", "\n".join(errors))
+                self._set_status_threadsafe("ពិនិត្យអាប់ដេតបរាជ័យ។")
+                self._show_popup("កំហុសអាប់ដេត", "\n".join(errors))
             else:
-                self._set_status_threadsafe("Already up to date!")
-                self._show_popup("Up to Date", "You already have the latest version from GitHub.")
+                self._set_status_threadsafe("កម្មវិធីជាកំណែថ្មីបំផុតហើយ!")
+                self._show_popup("ថ្មីបំផុត", "អ្នកមានកំណែថ្មីបំផុតពី GitHub រួចហើយ។")
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _stop_job(self, *_):
         self.engine.cancel()
-        self._set_status_threadsafe("Stopping...")
+        self._set_status_threadsafe("កំពុងបញ្ឈប់...")
 
     def _start_download_whisper_model(self, *_):
         if self.is_busy:
@@ -1565,18 +1565,18 @@ class KhmerDubApp(App):
         self._save_config()
         self.engine.reset_cancel()
         self._set_progress_range(0, 100, "")
-        self._set_progress_threadsafe(0, "Starting Whisper model download...")
+        self._set_progress_threadsafe(0, "កំពុងចាប់ផ្ដើមទាញយកម៉ូដែល Whisper...")
         self._set_busy(True)
 
         def _worker():
             try:
                 path = self.engine.download_whisper_model(w_model, model_dir=model_dir)
-                self._set_progress_threadsafe(100, "Whisper model downloaded! (100%)")
+                self._set_progress_threadsafe(100, "ទាញយកម៉ូដែល Whisper រួចរាល់! (100%)")
                 self._show_popup("Model Ready", f"Saved offline model:\n{path}")
             except InterruptedError:
-                self._set_status_threadsafe("Cancelled.")
+                self._set_status_threadsafe("បានបោះបង់។")
             except Exception as e:
-                self._set_status_threadsafe("Model download failed.")
+                self._set_status_threadsafe("ទាញយកម៉ូដែលបរាជ័យ។")
                 self._show_popup("Download Error", str(e))
             finally:
                 self._set_busy(False)
@@ -1591,11 +1591,11 @@ class KhmerDubApp(App):
         if not videos and manual and os.path.isfile(manual):
             videos = [manual]
         if not videos:
-            self._show_popup("No Videos", "Tap '+ Add' to select 1 or more videos first.")
+            self._show_popup("គ្មានវីដេអូ", "សូមចុច '+ បន្ថែម' ដើម្បីជ្រើសរើសវីដេអូជាមុន។")
             return
         chunk_mins = parse_split_minutes(self.split_video_spinner.text)
         if chunk_mins <= 0:
-            self._show_popup("Select Split Duration", "Choose 1 min, 3 min, 5 min, 10 min, 15 min, or 20 min first.")
+            self._show_popup("ជ្រើសរើសរយៈពេលកាត់", "សូមជ្រើសរើស 1 នាទី, 3 នាទី, 5 នាទី, 10 នាទី, 15 នាទី ឬ 20 នាទីជាមុន។")
             return
 
         out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
@@ -1630,19 +1630,19 @@ class KhmerDubApp(App):
 
                 lines = [f"Split complete ({chunk_mins} min parts): {len(all_parts)} file(s)"]
                 if exported:
-                    lines.append("\nSaved to Gallery / Movies:\n" + "\n".join(exported[-10:]))
+                    lines.append("\nបានរក្សាទុកក្នុង Gallery / Movies:\n" + "\n".join(exported[-10:]))
                 if warns_all:
                     lines.append("\nNotes:\n" + "\n".join(warns_all[-3:]))
                 self._set_progress_threadsafe(100, f"Split done! ({len(all_parts)} part(s)) — 100%")
                 self._show_popup(
-                    "Split Done",
+                    "កាត់វីដេអូរួចរាល់",
                     "\n".join(lines),
                     video_uri=uris_all[0] if uris_all else None,
                 )
             except InterruptedError:
-                self._set_status_threadsafe("Split cancelled.")
+                self._set_status_threadsafe("បានបោះបង់ការកាត់វីដេអូ។")
             except Exception as e:
-                self._set_status_threadsafe("Split failed.")
+                self._set_status_threadsafe("កាត់វីដេអូបរាជ័យ។")
                 self._show_popup("Split Error", f"ERROR Split: {e}\n{traceback.format_exc()[-350:]}")
             finally:
                 self._set_busy(False)
@@ -1657,7 +1657,7 @@ class KhmerDubApp(App):
         if not videos and manual and os.path.isfile(manual):
             videos = [manual]
         if not videos:
-            self._show_popup("No Videos", "Tap '+ Add' to select 1 or more videos first.")
+            self._show_popup("គ្មានវីដេអូ", "សូមចុច '+ បន្ថែម' ដើម្បីជ្រើសរើសវីដេអូជាមុន។")
             return
 
         tr_eng = self.transcribe_engine_spinner.text
@@ -1679,7 +1679,7 @@ class KhmerDubApp(App):
         self._save_config()
         self.engine.reset_cancel()
         self._set_progress_range(0, 100, "")
-        self._set_progress_threadsafe(0, f"Auto Batch started ({len(videos)} video(s))...")
+        self._set_progress_threadsafe(0, f"ចាប់ផ្ដើមដំណើរការ ({len(videos)} វីដេអូ)...")
         self._set_busy(True)
 
         def _worker():
@@ -1797,11 +1797,11 @@ class KhmerDubApp(App):
                     export_warnings.extend(warns)
                     exported_video_uris.extend(uris)
 
-                summary_lines = [f"Completed {len(rendered_mp4s)}/{total} video(s)!"]
+                summary_lines = [f"បានបញ្ចប់ {len(rendered_mp4s)}/{total} វីដេអូ!"]
                 if split_input_parts:
                     summary_lines.append(f"Auto-split first into {len(split_input_parts)} part(s) ({split_mins} min each) and dubbed only the parts.")
                 if exported_all:
-                    summary_lines.append("\nSaved to Gallery / Movies:\n" + "\n".join(exported_all[-8:]))
+                    summary_lines.append("\nបានរក្សាទុកក្នុង Gallery / Movies:\n" + "\n".join(exported_all[-8:]))
                 elif rendered_mp4s:
                     summary_lines.append("\nSaved in app folder:\n" + "\n".join(rendered_mp4s[-4:]))
                 if merged_path:
@@ -1810,13 +1810,13 @@ class KhmerDubApp(App):
                     summary_lines.append("\nNotes:\n" + "\n".join(export_warnings[-3:]))
 
                 last_video_uri = exported_video_uris[-1] if exported_video_uris else None
-                self._set_progress_threadsafe(100, f"Auto Batch done! ({len(rendered_mp4s)}/{total}) — 100%")
-                self._show_popup("Auto Batch Done", "\n".join(summary_lines), video_uri=last_video_uri)
+                self._set_progress_threadsafe(100, f"រួចរាល់! ({len(rendered_mp4s)}/{total}) — 100%")
+                self._show_popup("ដំណើរការរួចរាល់", "\n".join(summary_lines), video_uri=last_video_uri)
             except InterruptedError:
-                self._set_status_threadsafe("Auto Batch cancelled.")
+                self._set_status_threadsafe("បានបោះបង់ការងារ។")
             except Exception as e:
                 err = f"ERROR Auto Batch: {e}\n{traceback.format_exc()[-400:]}"
-                self._set_status_threadsafe("Auto Batch failed.")
+                self._set_status_threadsafe("ដំណើរការបរាជ័យ។")
                 self._show_popup("Auto Batch Error", err)
             finally:
                 for sp in split_input_parts:
