@@ -738,7 +738,7 @@ class KhmerDubApp(App):
         self.default_style = TRANSLATION_STYLES[0]          # រឿងចិនបុរាណ & សម័យ
         self.default_voice_mode = VOICE_MODES[0]            # Auto [M]/[F] (Piseth & Sreymom)
         self.default_smart_rate = SMART_RATE_MODES[0]       # Smart Rate (Auto Fit Slot)
-        self.default_orig_duck = ORIG_DUCK_MODES[0]         # Original Audio: 8% (Mute ±1s)
+        self.default_orig_duck = ORIG_DUCK_MODES[0]         # Original Audio: 8% (Mute +/-1s)
 
         split_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         init_split = saved.get("split_video_mode", SPLIT_VIDEO_MODES[0])
@@ -1078,7 +1078,7 @@ class KhmerDubApp(App):
         )
         stage.add_widget(img_widget)
 
-        sample_text = "សួស្តី! នេះជាឧទាហរណ៍អក្សររត់ខ្មែរ"
+        sample_text = "Subtitle Preview (Khmer)"
         sub_box = DraggableSubtitleBox(
             text=sample_text,
             color=get_color_from_hex(st.get("color_hex", "#FFFF00")),

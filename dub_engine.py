@@ -80,7 +80,7 @@ GEMINI_MODELS = [
     "gemini-flash-latest",
 ]
 
-GEMINI_AUTO_ENGINE = "Google Gemini Auto (ស្វ័យប្រវត្តិ)"
+GEMINI_AUTO_ENGINE = "Google Gemini Auto"
 GEMINI_38_FLASH_ENGINE = "Google Gemini 3.8 Flash"
 GEMINI_36_FLASH_ENGINE = "Google Gemini 3.6 Flash"
 GEMINI_35_LITE_ENGINE = "Google Gemini 3.5 Flash Lite"
@@ -136,11 +136,11 @@ SMART_RATE_MODES = [
 ]
 
 ORIG_DUCK_MODES = [
-    "Original Audio: 8% (Mute ±1s)",
-    "Original Audio: 9% (Mute ±1s)",
+    "Original Audio: 40% (Mute +/-1s)",
+    "Original Audio: 8% (Mute +/-1s)",
+    "Original Audio: 9% (Mute +/-1s)",
     "Original Audio: 0% (Mute All)",
-    "Original Audio: 8% (No Mute)",
-    "Original Audio: 9% (No Mute)",
+    "Original Audio: 40% (No Mute)",
 ]
 
 SPLIT_VIDEO_MODES = [
@@ -191,9 +191,10 @@ def _format_ass_time(seconds):
 def parse_orig_duck_mode(mode_text):
     """Return (orig_volume_float, duck_mute_pad_seconds) from ORIG_DUCK_MODES label."""
     s = (mode_text or "").strip()
-    if "0%" in s:
+    m_pct = re.search(r"(\d+)\s*%", s)
+    vol = (int(m_pct.group(1)) / 100.0) if m_pct else 0.40
+    if vol <= 0.0:
         return 0.0, 0.0
-    vol = 0.09 if "9%" in s else 0.08
     pad = 0.0 if "No Mute" in s else 1.0
     return vol, pad
 
@@ -1453,7 +1454,7 @@ class KhmerDubEngine:
         khmer_text,
         out_dir,
         voice_mode=VOICE_MODES[0],
-        orig_volume=0.08,
+        orig_volume=0.40,
         ai_volume=1.2,
         burn_subtitles=False,
         smart_rate_mode=SMART_RATE_MODES[0],
