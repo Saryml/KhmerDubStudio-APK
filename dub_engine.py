@@ -1256,27 +1256,75 @@ class KhmerDubEngine:
         return out_srt_path
 
     def get_video_dimensions(self, path):
+        """Return real display (width, height) of video using ffprobe, with ffmpeg -i fallback & rotation handling."""
+        if not path or not os.path.isfile(path):
+            return 1280, 720
+
+        # 1. Try ffprobe (with rotation check)
         ffprobe = find_ffprobe()
-        if not ffprobe or not path or not os.path.isfile(path):
-            return 1080, 1920
-        try:
-            res = subprocess.run(
-                [
-                    ffprobe, "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=width,height",
-                    "-of", "csv=s=x:p=0", path,
-                ],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
-            )
-            txt = (res.stdout or "").strip().splitlines()[0].strip()
-            if "x" in txt:
-                w, h = txt.split("x", 1)
-                wi, hi = int(w), int(h)
-                if wi > 0 and hi > 0:
-                    return wi, hi
-        except Exception:
-            pass
-        return 1080, 1920
+        if ffprobe:
+            try:
+                res = subprocess.run(
+                    [
+                        ffprobe, "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+                        "-of", "json", path,
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    info = json.loads(res.stdout)
+                    streams = info.get("streams") or []
+                    if streams:
+                        s0 = streams[0]
+                        wi = int(s0.get("width") or 0)
+                        hi = int(s0.get("height") or 0)
+                        rot = 0
+                        tags = s0.get("tags") or {}
+                        if "rotate" in tags:
+                            try:
+                                rot = int(float(tags["rotate"]))
+                            except Exception:
+                                pass
+                        for sd in s0.get("side_data_list") or []:
+                            if "rotation" in sd:
+                                try:
+                                    rot = int(float(sd["rotation"]))
+                                except Exception:
+                                    pass
+                        if abs(rot) % 180 == 90:
+                            wi, hi = hi, wi
+                        if wi > 0 and hi > 0:
+                            return wi, hi
+            except Exception:
+                pass
+
+        # 2. Always-available fallback: parse `ffmpeg -i` stderr (handles missing libffprobe.so on Android!)
+        ffmpeg_bin = find_ffmpeg()
+        if ffmpeg_bin:
+            try:
+                res_ff = subprocess.run(
+                    [ffmpeg_bin, "-i", path],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
+                )
+                err = res_ff.stderr or ""
+                v_lines = [ln for ln in err.splitlines() if "Video:" in ln]
+                for ln in v_lines:
+                    m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", ln)
+                    if m:
+                        wi, hi = int(m.group(1)), int(m.group(2))
+                        if wi >= 100 and hi >= 100:
+                            # Check rotation in ffmpeg metadata
+                            rot_m = re.search(r"(?:rotate\s*:\s*(-?\d+)|rotation of\s*(-?\d+(?:\.\d+)?))", err, re.IGNORECASE)
+                            if rot_m:
+                                rval = rot_m.group(1) or rot_m.group(2)
+                                if rval and abs(int(round(float(rval)))) % 180 == 90:
+                                    wi, hi = hi, wi
+                            return wi, hi
+            except Exception:
+                pass
+
+        return 1280, 720
 
     def extract_preview_frame(self, video_path, out_jpg, time_sec=None):
         ffmpeg_bin = find_ffmpeg()

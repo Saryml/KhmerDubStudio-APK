@@ -1515,7 +1515,11 @@ class KhmerDubApp(App):
             sw, sh = stage.width, stage.height
             if sw <= 1 or sh <= 1:
                 return stage.x, stage.y, max(1.0, sw), max(1.0, sh)
-            aspect = float(vw) / max(1.0, float(vh))
+            # Prefer the actual extracted preview JPEG texture aspect ratio (always matches FFmpeg display output!)
+            tw, th = img_widget.texture_size
+            eff_w = float(tw) if (tw and th and tw > 10 and th > 10) else float(vw)
+            eff_h = float(th) if (tw and th and tw > 10 and th > 10) else float(vh)
+            aspect = eff_w / max(1.0, eff_h)
             if sw / sh > aspect:
                 rh = sh
                 rw = rh * aspect
@@ -1528,11 +1532,14 @@ class KhmerDubApp(App):
 
         def _update_info_and_save_pos():
             rx, ry, rw, rh = _stage_rect()
+            # Keep inside exact video rect
+            sub_box.center_x = max(rx + sub_box.width * 0.5, min(rx + rw - sub_box.width * 0.5, sub_box.center_x))
+            sub_box.center_y = max(ry + sub_box.height * 0.5, min(ry + rh - sub_box.height * 0.5, sub_box.center_y))
             px = max(0.05, min(0.95, (sub_box.center_x - rx) / max(1.0, rw)))
             py = max(0.05, min(0.95, (ry + rh - sub_box.center_y) / max(1.0, rh)))
             st["pos_x"] = round(px, 3)
             st["pos_y"] = round(py, 3)
-            info_lbl.text = f"Drag subtitle to move • Size: {int(st['font_size'])} • Pos: ({int(px*100)}%, {int(py*100)}%)"
+            info_lbl.text = f"Drag subtitle/logo • Sub: ({int(px*100)}%, {int(py*100)}%) • Logo: ({int(lg['pos_x']*100)}%, {int(lg['pos_y']*100)}%)"
 
         sub_box._on_move_cb = _update_info_and_save_pos
 
@@ -1551,10 +1558,14 @@ class KhmerDubApp(App):
 
         def _update_logo_pos():
             rx, ry, rw, rh = _stage_rect()
+            # Keep inside exact video rect
+            logo_box.center_x = max(rx + logo_box.width * 0.5, min(rx + rw - logo_box.width * 0.5, logo_box.center_x))
+            logo_box.center_y = max(ry + logo_box.height * 0.5, min(ry + rh - logo_box.height * 0.5, logo_box.center_y))
             lx = max(0.02, min(0.98, (logo_box.center_x - rx) / max(1.0, rw)))
             ly = max(0.02, min(0.98, (ry + rh - logo_box.center_y) / max(1.0, rh)))
             lg["pos_x"] = round(lx, 3)
             lg["pos_y"] = round(ly, 3)
+            info_lbl.text = f"Drag subtitle/logo • Sub: ({int(st['pos_x']*100)}%, {int(st['pos_y']*100)}%) • Logo: ({int(lx*100)}%, {int(ly*100)}%)"
 
         logo_box._on_move_cb = _update_logo_pos
 
