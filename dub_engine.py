@@ -1959,3 +1959,246 @@ class KhmerDubEngine:
         self._progress(100, f"Split into {len(parts)} part(s)")
         self._log(f"Split complete (re-encoded): {len(parts)} part(s)")
         return parts
+
+    def _sanitize_dl_filename(self, title, fallback="video"):
+        clean = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", str(title or "")).strip()
+        clean = re.sub(r"\s+", "_", clean).strip("._")
+        if not clean:
+            clean = fallback
+        return clean[:64]
+
+    def _http_get_json(self, url, headers=None, timeout=25):
+        hdrs = {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            )
+        }
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _download_stream_to_file(self, url, dst_path, headers=None, prog_start=0.0, prog_end=100.0, label="Downloading"):
+        hdrs = {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            )
+        }
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
+        downloaded = 0
+        last_pct = -1
+        span = max(0.0, prog_end - prog_start)
+        with urllib.request.urlopen(req, timeout=45) as resp, open(dst_path, "wb") as f:
+            total = int(resp.headers.get("Content-Length") or 0)
+            while True:
+                self._check_cancel()
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if total > 0:
+                    local_pct = int(downloaded * 100 / total)
+                    if local_pct >= last_pct + 4 or local_pct == 100:
+                        last_pct = local_pct
+                        overall = prog_start + (local_pct / 100.0) * span
+                        self._progress(overall, f"{label}: {local_pct}% ({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)")
+        if downloaded < 1024:
+            raise RuntimeError(f"Downloaded stream too small ({downloaded} bytes).")
+        return dst_path
+
+    def _resolve_bilibili_url(self, raw_url):
+        s = (raw_url or "").strip()
+        if "b23.tv" in s.lower():
+            req = urllib.request.Request(
+                s,
+                headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) Chrome/120.0.0.0"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                s = resp.geturl() or s
+        m_bv = re.search(r"(BV[0-9A-Za-z]{10})", s)
+        if m_bv:
+            return m_bv.group(1), None
+        m_av = re.search(r"(?:av|aid=)(\d+)", s, re.IGNORECASE)
+        if m_av:
+            return None, m_av.group(1)
+        return None, None
+
+    def _download_bilibili(self, url, out_dir):
+        bvid, aid = self._resolve_bilibili_url(url)
+        if not bvid and not aid:
+            raise ValueError("Invalid Bilibili link. Paste a bilibili.com/video/BV... or b23.tv link.")
+
+        bili_hdrs = {
+            "Referer": "https://www.bilibili.com/",
+            "Origin": "https://www.bilibili.com",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        }
+        self._progress(5, "Fetching Bilibili video info")
+        view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
+        info = self._http_get_json(f"https://api.bilibili.com/x/web-interface/view?{view_q}", headers=bili_hdrs)
+        if info.get("code") != 0 or not info.get("data"):
+            raise RuntimeError(f"Bilibili info error: {info.get('message') or 'Video unavailable'}")
+        data = info["data"]
+        bvid = data.get("bvid") or bvid
+        cid = data.get("cid")
+        title = data.get("title") or bvid or f"bilibili_{aid}"
+        safe_name = self._sanitize_dl_filename(title, fallback=bvid or "bilibili")
+        out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
+        if not cid:
+            raise RuntimeError("Bilibili returned no video cid.")
+
+        # Try DASH (720p/480p/360p) + FFmpeg mux first
+        ffmpeg_bin = find_ffmpeg()
+        if ffmpeg_bin:
+            play_dash = self._http_get_json(
+                f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=16&fourk=0",
+                headers=bili_hdrs,
+            )
+            dash = ((play_dash.get("data") or {}).get("dash")) if play_dash.get("code") == 0 else None
+            if dash and dash.get("video") and dash.get("audio"):
+                v_list = sorted(dash["video"], key=lambda x: abs(int(x.get("height") or 720) - 720))
+                a_list = sorted(dash["audio"], key=lambda x: int(x.get("bandwidth") or 0), reverse=True)
+                v_url = v_list[0].get("baseUrl") or v_list[0].get("base_url")
+                a_url = a_list[0].get("baseUrl") or a_list[0].get("base_url")
+                if v_url and a_url:
+                    uid = uuid.uuid4().hex[:6]
+                    tmp_v = os.path.join(out_dir, f".bili_v_{uid}.m4s")
+                    tmp_a = os.path.join(out_dir, f".bili_a_{uid}.m4s")
+                    try:
+                        self._download_stream_to_file(v_url, tmp_v, headers=bili_hdrs, prog_start=10, prog_end=68, label="Bilibili Video")
+                        self._download_stream_to_file(a_url, tmp_a, headers=bili_hdrs, prog_start=68, prog_end=90, label="Bilibili Audio")
+                        self._progress(92, "Muxing Bilibili MP4")
+                        res = subprocess.run(
+                            [ffmpeg_bin, "-y", "-i", tmp_v, "-i", tmp_a, "-c", "copy", "-movflags", "+faststart", out_mp4],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                        )
+                        if res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                            self._progress(100, "Bilibili download complete")
+                            return out_mp4, title
+                    finally:
+                        for tp in (tmp_v, tmp_a):
+                            if os.path.exists(tp):
+                                try:
+                                    os.remove(tp)
+                                except OSError:
+                                    pass
+
+        # Fallback: single progressive MP4 (durl)
+        play_prog = self._http_get_json(
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0",
+            headers=bili_hdrs,
+        )
+        durl = ((play_prog.get("data") or {}).get("durl")) if play_prog.get("code") == 0 else None
+        if durl and durl[0].get("url"):
+            self._download_stream_to_file(durl[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
+            self._progress(100, "Bilibili download complete")
+            return out_mp4, title
+        raise RuntimeError("Could not get a playable Bilibili stream URL.")
+
+    def _extract_youtube_id(self, url):
+        s = (url or "").strip()
+        for pat in (
+            r"(?:v=|/v/|youtu\.be/|/embed/|/shorts/)([A-Za-z0-9_-]{11})",
+            r"^([A-Za-z0-9_-]{11})$",
+        ):
+            m = re.search(pat, s)
+            if m:
+                return m.group(1)
+        return None
+
+    def _download_youtube(self, url, out_dir):
+        vid = self._extract_youtube_id(url)
+        if not vid:
+            raise ValueError("Invalid YouTube link. Paste a youtube.com or youtu.be link.")
+
+        self._progress(8, "Fetching YouTube video info")
+        api_url = "https://www.youtube.com/youtubei/v1/player"
+        clients = [
+            {
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "19.09.37",
+                        "androidSdkVersion": 30,
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+                "videoId": vid,
+            },
+            {
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "19.09.3",
+                        "deviceModel": "iPhone14,3",
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+                "videoId": vid,
+            },
+        ]
+        last_err = None
+        for payload in clients:
+            try:
+                data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    api_url,
+                    data=data,
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    info = json.loads(resp.read().decode("utf-8", errors="replace"))
+                play_status = (info.get("playabilityStatus") or {}).get("status")
+                if play_status != "OK":
+                    reason = (info.get("playabilityStatus") or {}).get("reason") or play_status
+                    last_err = f"YouTube unavailable: {reason}"
+                    continue
+                sd = info.get("streamingData") or {}
+                formats = sd.get("formats") or []
+                mp4_fmts = [
+                    f for f in formats
+                    if f.get("url") and "video/mp4" in str(f.get("mimeType") or "").lower()
+                ]
+                if not mp4_fmts:
+                    last_err = "No direct MP4 stream found (YouTube may require yt-dlp for this video)."
+                    continue
+                # Pick highest progressive MP4 <= 720p
+                mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
+                stream_url = mp4_fmts[0]["url"]
+                title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
+                safe_name = self._sanitize_dl_filename(title, fallback=f"youtube_{vid}")
+                out_mp4 = os.path.join(out_dir, f"{safe_name}.mp4")
+                self._download_stream_to_file(stream_url, out_mp4, prog_start=12, prog_end=98, label="YouTube MP4")
+                self._progress(100, "YouTube download complete")
+                return out_mp4, title
+            except InterruptedError:
+                raise
+            except Exception as e:
+                last_err = str(e)
+        raise RuntimeError(last_err or "Could not download this YouTube video (requires yt-dlp).")
+
+    def download_video_url(self, url, out_dir):
+        """Download a video MP4 from YouTube or Bilibili without external pip libraries."""
+        self._check_cancel()
+        clean_url = (url or "").strip()
+        if not clean_url:
+            raise ValueError("Please paste a YouTube or Bilibili video URL.")
+        os.makedirs(out_dir, exist_ok=True)
+        low = clean_url.lower()
+        if "bilibili.com" in low or "b23.tv" in low or re.match(r"^BV[0-9A-Za-z]{10}$", clean_url):
+            return self._download_bilibili(clean_url, out_dir)
+        if "youtube.com" in low or "youtu.be" in low or re.match(r"^[A-Za-z0-9_-]{11}$", clean_url):
+            return self._download_youtube(clean_url, out_dir)
+        raise ValueError("Unsupported URL. Paste a YouTube or Bilibili video link.")
