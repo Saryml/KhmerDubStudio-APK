@@ -561,50 +561,67 @@ def _copy_content_uri_to_local(context, uri, out_dir):
         stem, ext = os.path.splitext(display_name)
         dst_path = os.path.join(out_dir, f"{stem}_{int(time.time())}{ext}")
 
-    in_stream = resolver.openInputStream(uri)
-    if in_stream is None:
-        raise RuntimeError("Could not open selected video stream.")
+    copied_ok = False
+    last_err = None
 
-    BufferedInputStream = autoclass("java.io.BufferedInputStream")
-    FileOutputStream = autoclass("java.io.FileOutputStream")
-    JArray = autoclass("java.lang.reflect.Array")
-    JByte = autoclass("java.lang.Byte")
-
-    bis = BufferedInputStream(in_stream, 65536)
-    fos = FileOutputStream(dst_path)
-    buf = JArray.newInstance(JByte.TYPE, 65536)
-    total_bytes = 0
+    # Method 1 (Best, Android 8+ / API 26+): native JVM Files.copy()
+    # Runs 100% inside Java with ZERO pyjnius byte[] marshaling (never writes zeros!)
     try:
-        # Reliable full-stream copy until EOF (-1) for Gallery, MediaStore, and Google Photos
-        while True:
-            n = bis.read(buf)
-            if n is None or n < 0:
-                break
-            if n == 0:
-                continue
-            fos.write(buf, 0, n)
-            total_bytes += n
-        fos.flush()
-        try:
-            fos.getFD().sync()
-        except Exception:
-            pass
-    finally:
-        try:
-            bis.close()
-        except Exception:
-            pass
-        try:
-            in_stream.close()
-        except Exception:
-            pass
-        try:
-            fos.close()
-        except Exception:
-            pass
+        BuildVersion = autoclass("android.os.Build$VERSION")
+        if int(BuildVersion.SDK_INT) >= 26:
+            Files = autoclass("java.nio.file.Files")
+            Paths = autoclass("java.nio.file.Paths")
+            StandardCopyOption = autoclass("java.nio.file.StandardCopyOption")
+            JString = autoclass("java.lang.String")
+            in_stream = resolver.openInputStream(uri)
+            if in_stream is None:
+                raise RuntimeError("openInputStream returned null")
+            try:
+                target_p = Paths.get(JString(dst_path), [])
+                opts = [StandardCopyOption.REPLACE_EXISTING]
+                Files.copy(in_stream, target_p, opts)
+                copied_ok = True
+            finally:
+                try:
+                    in_stream.close()
+                except Exception:
+                    pass
+    except Exception as e1:
+        last_err = e1
+        copied_ok = False
 
-    if total_bytes < 1024 or not os.path.isfile(dst_path) or os.path.getsize(dst_path) < 1024:
-        raise RuntimeError(f"Copied video is invalid/incomplete ({total_bytes} bytes).")
+    # Method 2 (Universal fallback): detach raw Linux fd from ParcelFileDescriptor and copy in pure Python
+    if not copied_ok:
+        try:
+            pfd = resolver.openFileDescriptor(uri, "r")
+            if pfd is None:
+                raise RuntimeError("openFileDescriptor returned null")
+            fd = pfd.detachFd()
+            with os.fdopen(fd, "rb") as fin, open(dst_path, "wb") as fout:
+                while True:
+                    chunk = fin.read(262144)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                fout.flush()
+                os.fsync(fout.fileno())
+            copied_ok = True
+        except Exception as e2:
+            last_err = e2
+
+    if not copied_ok or not os.path.isfile(dst_path) or os.path.getsize(dst_path) < 1024:
+        raise RuntimeError(f"Could not import video ({last_err}).")
+
+    # Sanity check: reject all-zero corrupted files immediately
+    with open(dst_path, "rb") as vf:
+        head = vf.read(32)
+    if not head or head == b"\x00" * len(head):
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
+        raise RuntimeError("Imported video header is corrupted (zeros). Try selecting from Downloads/Files.")
+
     return dst_path
 
 
