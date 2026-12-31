@@ -905,51 +905,95 @@ class KhmerDubEngine:
         try:
             file_size_mb = os.path.getsize(media_path) / (1024 * 1024)
             prompt = (
-                "Transcribe all spoken dialogue in this media accurately with timestamps and speaker gender tags.\n"
+                "Transcribe EVERY spoken dialogue line in this audio accurately with exact timestamps and speaker gender tags.\n"
+                "Do NOT skip any short phrase, phone call, background shopkeeper line, or lines near the end of the audio.\n"
                 "Output STRICTLY one line per short dialogue phrase in this exact format:\n"
                 "[0.00 - 2.50] [M] Spoken text here\n"
                 "[2.50 - 5.10] [F] Next spoken text here\n"
                 "Rules:\n"
-                "- Use [M] for male voices (men/boys/elders) and [F] for female voices (women/girls).\n"
-                "- Timestamps must be exact speech start/end seconds from 0.00s of the audio file with 2 decimals, ascending. Never shift, skip silence offsets, or estimate durations.\n"
+                "- Listen carefully to voice pitch for speaker gender: use [F] for EVERY female voice (women, girls, older women, nurses, female phone callers, female system/narrator voices) and [M] for male voices (men, boys, elderly men).\n"
+                "- Timestamps must be exact speech start/end seconds from 0.00s of THIS audio clip with 2 decimals, ascending. Never shift, skip silence offsets, or estimate durations.\n"
                 "- Do NOT include markdown, code fences, numbering, or commentary.\n"
-                "- Skip background music, coughing, laughter, and non-verbal SFX."
+                "- Skip only non-verbal music, coughing, laughter, and SFX."
             )
 
-            if file_size_mb <= 14.0:
+            def _transcribe_single_clip(clip_path, clip_mime, offset_sec=0.0):
+                sz_mb = os.path.getsize(clip_path) / (1024 * 1024)
+                if sz_mb <= 14.0:
+                    with open(clip_path, "rb") as cf:
+                        b64 = base64.b64encode(cf.read()).decode("ascii")
+                    c_contents = [{
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": clip_mime, "data": b64}},
+                            {"text": prompt},
+                        ],
+                    }]
+                else:
+                    file_uri = self._upload_gemini_file(api_key, clip_path, clip_mime)
+                    c_contents = [{
+                        "role": "user",
+                        "parts": [
+                            {"fileData": {"mimeType": clip_mime, "fileUri": file_uri}},
+                            {"text": prompt},
+                        ],
+                    }]
+                res_txt = self._call_gemini_rest(api_key, model_name, c_contents, timeout=240)
+                out_c = []
+                for ln in res_txt.splitlines():
+                    s = _clean_timed_line(ln)
+                    m = TIMED_LINE_RE.match(s) if s else None
+                    if m:
+                        try:
+                            ts0 = max(0.0, parse_timestamp(m.group(1))) + offset_sec
+                            ts1 = max(parse_timestamp(m.group(1)) + 0.15, parse_timestamp(m.group(2))) + offset_sec
+                            body = m.group(3).strip()
+                            if body:
+                                out_c.append(f"[{ts0:.2f} - {ts1:.2f}] {body}")
+                        except ValueError:
+                            continue
+                return out_c, res_txt
+
+            # Chunk audio into 60s segments when duration > 75s so timestamps NEVER drift and ending lines aren't dropped!
+            total_dur = self._get_media_duration(media_path) if ffmpeg_bin else 0.0
+            cleaned_lines = []
+            result = ""
+            if ffmpeg_bin and total_dur > 75.0:
+                chunk_sec = 60.0
+                n_chunks = int((total_dur + chunk_sec - 0.1) // chunk_sec)
+                chunk_ext = ".m4a" if mime_type == "audio/mp4" else ".wav"
+                for ci in range(n_chunks):
+                    self._check_cancel()
+                    offset = ci * chunk_sec
+                    c_path = os.path.join(work_dir, f"gchunk_{uuid.uuid4().hex[:6]}_{ci}{chunk_ext}")
+                    try:
+                        c_cmd = [
+                            ffmpeg_bin, "-y", "-ss", f"{offset:.2f}", "-t", f"{chunk_sec:.2f}",
+                            "-i", media_path, "-vn",
+                        ]
+                        if chunk_ext == ".m4a":
+                            c_cmd += ["-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", c_path]
+                        else:
+                            c_cmd += ["-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le", c_path]
+                        subprocess.run(c_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+                        if os.path.isfile(c_path) and os.path.getsize(c_path) > 500:
+                            pct = 15.0 + (ci / max(1, n_chunks)) * 80.0
+                            self._progress(pct, f"Transcribing part {ci + 1}/{n_chunks}")
+                            self._status(f"Transcribing with Gemini (part {ci + 1}/{n_chunks})...")
+                            c_lines, raw_c = _transcribe_single_clip(c_path, mime_type, offset_sec=offset)
+                            cleaned_lines.extend(c_lines)
+                            if raw_c:
+                                result = (result + "\n" + raw_c).strip()
+                    finally:
+                        if os.path.exists(c_path):
+                            try:
+                                os.remove(c_path)
+                            except OSError:
+                                pass
+            else:
                 self._progress(40, f"Transcribing with Gemini ({file_size_mb:.1f} MB)")
                 self._status(f"Transcribing with Gemini ({file_size_mb:.1f} MB)...")
-                self._log(f"Sending inline base64 media ({file_size_mb:.1f} MB) to {model_name}...")
-                with open(media_path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode("ascii")
-                contents = [{
-                    "role": "user",
-                    "parts": [
-                        {"inlineData": {"mimeType": mime_type, "data": b64}},
-                        {"text": prompt},
-                    ],
-                }]
-            else:
-                self._progress(25, f"Uploading media ({file_size_mb:.1f} MB)")
-                self._status(f"Uploading media ({file_size_mb:.1f} MB) to Gemini...")
-                self._log(f"Uploading large media ({file_size_mb:.1f} MB) via Gemini File API...")
-                file_uri = self._upload_gemini_file(api_key, media_path, mime_type)
-                self._progress(55, "Transcribing with Gemini")
-                self._status("Transcribing with Gemini...")
-                contents = [{
-                    "role": "user",
-                    "parts": [
-                        {"fileData": {"mimeType": mime_type, "fileUri": file_uri}},
-                        {"text": prompt},
-                    ],
-                }]
-
-            result = self._call_gemini_rest(api_key, model_name, contents, timeout=240)
-            cleaned_lines = []
-            for ln in result.splitlines():
-                s = _clean_timed_line(ln)
-                if s and TIMED_LINE_RE.match(s):
-                    cleaned_lines.append(s)
+                cleaned_lines, result = _transcribe_single_clip(media_path, mime_type, offset_sec=0.0)
             output = "\n".join(cleaned_lines).strip() or result.strip()
             if not output:
                 raise RuntimeError("Gemini returned an empty transcription.")
@@ -1402,8 +1446,8 @@ class KhmerDubEngine:
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
             "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-            f"Style: Default,Noto Sans Khmer,{ass_fs},{ass_col},&H000000FF,&H00000000,&H64000000,"
-            f"-1,0,0,0,100,100,0,0,1,{outline},1,5,20,20,20,1\n\n"
+            f"Style: Default,Noto Sans Khmer,{ass_fs},{ass_col},&H000000FF,&H99000000,&H99000000,"
+            f"-1,0,0,0,100,100,0,0,3,{max(4, outline * 2)},0,5,20,20,20,1\n\n"
             "[Events]\n"
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         )
