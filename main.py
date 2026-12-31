@@ -784,20 +784,7 @@ class KhmerDubApp(App):
         burn_row.add_widget(btn_preview_sub)
         body.add_widget(burn_row)
 
-        keep_alive_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
-        self.keep_alive_cb = CheckBox(
-            active=bool(saved.get("keep_alive", True)),
-            size_hint_x=None,
-            width=dp(36),
-        )
-        keep_alive_row.add_widget(self.keep_alive_cb)
-        keep_alive_row.add_widget(Label(
-            text="Keep Alive (Prevent sleep while processing)",
-            font_size="12sp",
-            color=get_color_from_hex("#86efac"),
-            halign="left",
-        ))
-        body.add_widget(keep_alive_row)
+        # Keep Alive is always enabled while processing (UI hidden)
 
         # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
@@ -914,7 +901,7 @@ class KhmerDubApp(App):
             "whisper_model": self.whisper_model_spinner.text,
             "whisper_lang": self.whisper_lang_spinner.text,
             "merge_all": bool(self.merge_all_cb.active),
-            "keep_alive": bool(self.keep_alive_cb.active),
+            "keep_alive": True,
             "burn_subtitles": bool(self.burn_sub_cb.active),
             "sub_style": dict(self.sub_style),
         }
@@ -996,7 +983,7 @@ class KhmerDubApp(App):
             self.btn_auto_batch.disabled = busy
             self.btn_split_now.disabled = busy
             self.btn_stop.disabled = not busy
-            if busy and self.keep_alive_cb.active:
+            if busy:
                 self.keep_alive.acquire()
             else:
                 self.keep_alive.release()
@@ -1366,15 +1353,40 @@ class KhmerDubApp(App):
             exported_all = []
             export_warnings = []
             exported_video_uris = []
+            split_input_parts = []
             try:
+                # If a split duration is selected, split FIRST and run batch ONLY on the split parts
+                # (do NOT run Auto Batch on the original unsplit video).
+                if split_mins > 0:
+                    pre_span = 12.0
+                    work_videos = []
+                    for s_idx, orig_vid in enumerate(videos, start=1):
+                        s_name = os.path.basename(orig_vid)
+                        p0 = ((s_idx - 1) / max(1, len(videos))) * pre_span
+                        p1 = (s_idx / max(1, len(videos))) * pre_span
+                        self._set_progress_range(p0, p1, f"Split [{s_idx}/{len(videos)}] ")
+                        self._set_progress_threadsafe(p0, f"Splitting {s_name} ({split_mins} min)...")
+                        parts = self.engine.split_video(orig_vid, out_dir, chunk_minutes=split_mins)
+                        new_parts = [p for p in parts if os.path.abspath(p) != os.path.abspath(orig_vid)]
+                        if new_parts:
+                            split_input_parts.extend(new_parts)
+                            work_videos.extend(new_parts)
+                        else:
+                            work_videos.append(orig_vid)
+                    videos = work_videos
+                    base_offset = pre_span
+                else:
+                    base_offset = 0.0
+
                 total = len(videos)
                 will_merge = merge_all and total >= 2
-                batch_span = 92.0 if will_merge else 100.0
+                end_cap = 92.0 if will_merge else 100.0
+                batch_span = end_cap - base_offset
                 per_vid = batch_span / max(1, total)
 
                 for idx, vid in enumerate(videos, start=1):
                     vname = os.path.basename(vid)
-                    v_base = (idx - 1) * per_vid
+                    v_base = base_offset + (idx - 1) * per_vid
                     prefix = f"[{idx}/{total}] "
 
                     # 1. Transcribe (0% - 30% of this video)
@@ -1450,24 +1462,9 @@ class KhmerDubApp(App):
                     export_warnings.extend(warns)
                     exported_video_uris.extend(uris)
 
-                split_created = []
-                if split_mins > 0:
-                    targets = [merged_path] if merged_path else rendered_mp4s
-                    for t_idx, target_vid in enumerate(targets, start=1):
-                        self._set_progress_range(95, 99, "")
-                        self._set_progress_threadsafe(95, f"Splitting output every {split_mins} min...")
-                        parts = self.engine.split_video(target_vid, out_dir, chunk_minutes=split_mins)
-                        new_parts = [p for p in parts if os.path.abspath(p) != os.path.abspath(target_vid)]
-                        if new_parts:
-                            split_created.extend(new_parts)
-                            saved, warns, uris = _export_to_public_downloads(new_parts)
-                            exported_all.extend(saved)
-                            export_warnings.extend(warns)
-                            exported_video_uris.extend(uris)
-
                 summary_lines = [f"Completed {len(rendered_mp4s)}/{total} video(s)!"]
-                if split_created:
-                    summary_lines.append(f"Split into {len(split_created)} part(s) ({split_mins} min each).")
+                if split_input_parts:
+                    summary_lines.append(f"Auto-split first into {len(split_input_parts)} part(s) ({split_mins} min each) and dubbed only the parts.")
                 if exported_all:
                     summary_lines.append("\nSaved to Gallery / Movies:\n" + "\n".join(exported_all[-8:]))
                 elif rendered_mp4s:
@@ -1487,6 +1484,12 @@ class KhmerDubApp(App):
                 self._set_status_threadsafe("Auto Batch failed.")
                 self._show_popup("Auto Batch Error", err)
             finally:
+                for sp in split_input_parts:
+                    try:
+                        if sp and os.path.isfile(sp):
+                            os.remove(sp)
+                    except OSError:
+                        pass
                 self._set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
