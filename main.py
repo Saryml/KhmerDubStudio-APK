@@ -1,5 +1,5 @@
 """
-KhmerDub Studio Mobile (Kivy Android APK)
+Video Translator AI by SARY (Kivy Android APK)
 Streamlined Workflow (No script editors or log viewer) + Keep Alive (WakeLock):
   1. Select Video(s)
   2. Choose Transcribe / Translate / Voice options
@@ -27,7 +27,11 @@ from kivy.core.window import Window
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.graphics import Color, Line, Rectangle
 from kivy.uix.checkbox import CheckBox
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.image import Image
+from kivy.uix.slider import Slider
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
@@ -40,8 +44,13 @@ from kivy.utils import get_color_from_hex, platform
 from dub_engine import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODELS,
+    DEFAULT_SUB_STYLE,
     KhmerDubEngine,
+    ORIG_DUCK_MODES,
     SMART_RATE_MODES,
+    SPLIT_VIDEO_MODES,
+    parse_split_minutes,
+    parse_orig_duck_mode,
     TRANSCRIBE_ENGINES,
     TRANSLATION_ENGINES,
     TRANSLATION_STYLES,
@@ -486,8 +495,57 @@ def _open_video_uri(uri_str):
         return False
 
 
+class DraggableSubtitleBox(Label):
+    """Touch-draggable Khmer subtitle preview overlay inside the video preview frame."""
+
+    def __init__(self, on_move_cb=None, **kwargs):
+        super().__init__(**kwargs)
+        self._on_move_cb = on_move_cb
+        self._drag_offset = (0.0, 0.0)
+        with self.canvas.before:
+            self._bg_color = Color(0, 0, 0, 0.35)
+            self._bg_rect = Rectangle(pos=self.pos, size=self.size)
+            self._bd_color = Color(0.22, 0.74, 0.97, 0.9)
+            self._bd_line = Line(rectangle=(self.x, self.y, self.width, self.height), width=1.2)
+        self.bind(pos=self._sync_bg, size=self._sync_bg)
+
+    def _sync_bg(self, *_):
+        self._bg_rect.pos = self.pos
+        self._bg_rect.size = self.size
+        self._bd_line.rectangle = (self.x, self.y, self.width, self.height)
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            touch.grab(self)
+            self._drag_offset = (self.center_x - touch.x, self.center_y - touch.y)
+            return True
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self and self.parent is not None:
+            p = self.parent
+            nx = touch.x + self._drag_offset[0]
+            ny = touch.y + self._drag_offset[1]
+            half_w = self.width * 0.5
+            half_h = self.height * 0.5
+            self.center_x = max(p.x + half_w, min(p.right - half_w, nx))
+            self.center_y = max(p.y + half_h, min(p.top - half_h, ny))
+            if self._on_move_cb:
+                self._on_move_cb()
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            if self._on_move_cb:
+                self._on_move_cb()
+            return True
+        return super().on_touch_up(touch)
+
+
 class KhmerDubApp(App):
-    title = "KhmerDub Studio Mobile"
+    title = "Video Translator AI by SARY"
 
     def build(self):
         Clock.schedule_once(lambda *_: _request_android_permissions(), 0.5)
@@ -505,13 +563,16 @@ class KhmerDubApp(App):
         self.video_paths = []
         self.config_file = os.path.join(self.user_data_dir, "khmer_dub_config.json")
         saved = self._load_config()
+        self.sub_style = dict(DEFAULT_SUB_STYLE)
+        if isinstance(saved.get("sub_style"), dict):
+            self.sub_style.update(saved["sub_style"])
 
         root = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
 
         # Header
         header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         header.add_widget(Label(
-            text="[b]KhmerDub Studio Mobile[/b]",
+            text="[b]Video Translator AI by SARY[/b]",
             markup=True,
             font_size="18sp",
             color=get_color_from_hex("#f8fafc"),
@@ -706,15 +767,61 @@ class KhmerDubApp(App):
         )
         body.add_widget(self.smart_rate_spinner)
 
-        burn_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
-        self.burn_sub_cb = CheckBox(active=False, size_hint_x=None, width=dp(36))
+        init_duck = saved.get("orig_duck_mode", ORIG_DUCK_MODES[0])
+        if init_duck not in ORIG_DUCK_MODES:
+            init_duck = ORIG_DUCK_MODES[0]
+        self.orig_duck_spinner = Spinner(
+            text=init_duck,
+            values=ORIG_DUCK_MODES,
+            size_hint_y=None,
+            height=dp(40),
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        body.add_widget(self.orig_duck_spinner)
+
+        split_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        init_split = saved.get("split_video_mode", SPLIT_VIDEO_MODES[0])
+        if init_split not in SPLIT_VIDEO_MODES:
+            init_split = SPLIT_VIDEO_MODES[0]
+        self.split_video_spinner = Spinner(
+            text=init_split,
+            values=SPLIT_VIDEO_MODES,
+            background_color=get_color_from_hex("#1e293b"),
+            color=(1, 1, 1, 1),
+        )
+        self.btn_split_now = Button(
+            text="Split Now",
+            size_hint_x=None,
+            width=dp(96),
+            background_color=get_color_from_hex("#d97706"),
+            bold=True,
+            font_size="12sp",
+        )
+        self.btn_split_now.bind(on_release=self._start_split_now)
+        split_row.add_widget(self.split_video_spinner)
+        split_row.add_widget(self.btn_split_now)
+        body.add_widget(split_row)
+
+        burn_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
+        self.burn_sub_cb = CheckBox(active=bool(saved.get("burn_subtitles", False)), size_hint_x=None, width=dp(34))
         burn_row.add_widget(self.burn_sub_cb)
         burn_row.add_widget(Label(
-            text="Burn Khmer Subtitles (slower than audio merge)",
+            text="Burn Khmer Subtitles",
             font_size="12sp",
             color=get_color_from_hex("#cbd5e1"),
             halign="left",
         ))
+        btn_preview_sub = Button(
+            text="Preview / Move Sub",
+            size_hint_x=None,
+            width=dp(146),
+            background_color=get_color_from_hex("#7c3aed"),
+            bold=True,
+            font_size="12sp",
+        )
+        btn_preview_sub.bind(on_release=self._open_subtitle_preview)
+        burn_row.add_widget(btn_preview_sub)
         body.add_widget(burn_row)
 
         keep_alive_row = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(8))
@@ -841,11 +948,15 @@ class KhmerDubApp(App):
             "style": self.style_spinner.text,
             "voice_mode": self.voice_spinner.text,
             "smart_rate": self.smart_rate_spinner.text,
+            "orig_duck_mode": self.orig_duck_spinner.text,
+            "split_video_mode": self.split_video_spinner.text,
             "transcribe_engine": self.transcribe_engine_spinner.text,
             "whisper_model": self.whisper_model_spinner.text,
             "whisper_lang": self.whisper_lang_spinner.text,
             "merge_all": bool(self.merge_all_cb.active),
             "keep_alive": bool(self.keep_alive_cb.active),
+            "burn_subtitles": bool(self.burn_sub_cb.active),
+            "sub_style": dict(self.sub_style),
         }
         try:
             os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
@@ -923,6 +1034,7 @@ class KhmerDubApp(App):
         def _apply(*_):
             self.is_busy = busy
             self.btn_auto_batch.disabled = busy
+            self.btn_split_now.disabled = busy
             self.btn_stop.disabled = not busy
             if busy and self.keep_alive_cb.active:
                 self.keep_alive.acquire()
@@ -989,6 +1101,177 @@ class KhmerDubApp(App):
             popup.open()
         Clock.schedule_once(_open)
 
+    def _open_subtitle_preview(self, *_):
+        videos = [p for p in self.video_paths if p and os.path.isfile(p)]
+        manual = self.video_input.text.strip()
+        vid = videos[0] if videos else (manual if manual and os.path.isfile(manual) else "")
+        if not vid:
+            self._show_popup("No Video", "Tap '+ Add' to select a video first before previewing subtitles.")
+            return
+
+        preview_jpg = os.path.join(self.user_data_dir, "preview_frame.jpg")
+        st = dict(self.sub_style)
+        try:
+            _, dur, cur_t = self.engine.extract_preview_frame(vid, preview_jpg, time_sec=None)
+            vw, vh = self.engine.get_video_dimensions(vid)
+        except Exception as e:
+            self._show_popup("Preview Error", str(e))
+            return
+
+        root = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(6))
+
+        # Preview stage with draggable Khmer subtitle overlay
+        stage_wrap = BoxLayout(padding=dp(2))
+        stage = FloatLayout()
+        img_widget = Image(
+            source=preview_jpg,
+            fit_mode="contain" if hasattr(Image, "fit_mode") else "scale-down",
+            pos_hint={"x": 0, "y": 0},
+            size_hint=(1, 1),
+        )
+        stage.add_widget(img_widget)
+
+        sample_text = "សួស្តី! នេះជាឧទាហរណ៍អក្សររត់ខ្មែរ"
+        sub_box = DraggableSubtitleBox(
+            text=sample_text,
+            color=get_color_from_hex(st.get("color_hex", "#FFFF00")),
+            bold=True,
+            halign="center",
+            valign="middle",
+            size_hint=(None, None),
+            size=(dp(260), dp(46)),
+            padding=(dp(8), dp(4)),
+        )
+        stage.add_widget(sub_box)
+        stage_wrap.add_widget(stage)
+        root.add_widget(stage_wrap)
+
+        info_lbl = Label(
+            text=f"Drag subtitle to move • Size: {int(st['font_size'])} • Pos: ({int(st['pos_x']*100)}%, {int(st['pos_y']*100)}%)",
+            size_hint_y=None,
+            height=dp(20),
+            font_size="11sp",
+            color=get_color_from_hex("#93c5fd"),
+        )
+        root.add_widget(info_lbl)
+
+        def _stage_rect():
+            sw, sh = stage.width, stage.height
+            if sw <= 1 or sh <= 1:
+                return stage.x, stage.y, max(1.0, sw), max(1.0, sh)
+            aspect = float(vw) / max(1.0, float(vh))
+            if sw / sh > aspect:
+                rh = sh
+                rw = rh * aspect
+            else:
+                rw = sw
+                rh = rw / aspect
+            rx = stage.x + (sw - rw) * 0.5
+            ry = stage.y + (sh - rh) * 0.5
+            return rx, ry, rw, rh
+
+        def _update_info_and_save_pos():
+            rx, ry, rw, rh = _stage_rect()
+            px = max(0.05, min(0.95, (sub_box.center_x - rx) / max(1.0, rw)))
+            py = max(0.05, min(0.95, (ry + rh - sub_box.center_y) / max(1.0, rh)))
+            st["pos_x"] = round(px, 3)
+            st["pos_y"] = round(py, 3)
+            info_lbl.text = f"Drag subtitle to move • Size: {int(st['font_size'])} • Pos: ({int(px*100)}%, {int(py*100)}%)"
+
+        sub_box._on_move_cb = _update_info_and_save_pos
+
+        def _apply_sub_visual(*_):
+            rx, ry, rw, rh = _stage_rect()
+            fs_px = max(dp(10), float(st["font_size"]) * (rh / 720.0))
+            sub_box.font_size = fs_px
+            sub_box.color = get_color_from_hex(st.get("color_hex", "#FFFF00"))
+            sub_box.text_size = (max(dp(120), rw * 0.88), None)
+            sub_box.texture_update()
+            tw, th = sub_box.texture_size
+            sub_box.size = (max(dp(80), min(rw * 0.96, tw + dp(16))), max(dp(26), th + dp(10)))
+            sub_box.center_x = rx + st["pos_x"] * rw
+            sub_box.center_y = ry + (1.0 - st["pos_y"]) * rh
+            info_lbl.text = f"Drag subtitle to move • Size: {int(st['font_size'])} • Pos: ({int(st['pos_x']*100)}%, {int(st['pos_y']*100)}%)"
+
+        stage.bind(size=lambda *_: Clock.schedule_once(_apply_sub_visual, 0))
+        stage.bind(pos=lambda *_: Clock.schedule_once(_apply_sub_visual, 0))
+
+        # Seek slider
+        seek_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(6))
+        seek_row.add_widget(Label(text="Frame", size_hint_x=None, width=dp(44), font_size="11sp"))
+        seek_slider = Slider(min=0.0, max=max(1.0, dur), value=min(cur_t, max(1.0, dur)))
+        btn_refresh = Button(text="Load", size_hint_x=None, width=dp(58), font_size="11sp", background_color=get_color_from_hex("#0284c7"))
+
+        def _refresh_frame(*_):
+            try:
+                self.engine.extract_preview_frame(vid, preview_jpg, time_sec=seek_slider.value)
+                img_widget.reload()
+            except Exception as e:
+                self._set_status_threadsafe(f"Preview frame error: {e}")
+
+        btn_refresh.bind(on_release=_refresh_frame)
+        seek_row.add_widget(seek_slider)
+        seek_row.add_widget(btn_refresh)
+        root.add_widget(seek_row)
+
+        # Size slider
+        size_row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(6))
+        size_row.add_widget(Label(text="Size", size_hint_x=None, width=dp(44), font_size="11sp"))
+        size_slider = Slider(min=12, max=48, value=float(st["font_size"]), step=1)
+        size_val = Label(text=str(int(st["font_size"])), size_hint_x=None, width=dp(34), font_size="12sp", bold=True)
+
+        def _on_size(_inst, val):
+            st["font_size"] = int(round(val))
+            size_val.text = str(st["font_size"])
+            _apply_sub_visual()
+
+        size_slider.bind(value=_on_size)
+        size_row.add_widget(size_slider)
+        size_row.add_widget(size_val)
+        root.add_widget(size_row)
+
+        # Color chips + Center button
+        color_row = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(5))
+        for label_c, hex_c in [("Yellow", "#FFFF00"), ("White", "#FFFFFF"), ("Cyan", "#00FFFF"), ("Green", "#00FF00")]:
+            bc = Button(
+                text=label_c,
+                font_size="11sp",
+                background_color=get_color_from_hex(hex_c),
+                color=(0, 0, 0, 1),
+                bold=True,
+            )
+            bc.bind(on_release=lambda _b, hc=hex_c: (st.__setitem__("color_hex", hc), _apply_sub_visual()))
+            color_row.add_widget(bc)
+
+        btn_center = Button(text="Center X", font_size="11sp", background_color=get_color_from_hex("#475569"), bold=True)
+        btn_center.bind(on_release=lambda *_: (st.__setitem__("pos_x", 0.5), _apply_sub_visual()))
+        color_row.add_widget(btn_center)
+        root.add_widget(color_row)
+
+        # Save / Close buttons
+        act_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        popup = Popup(title="Preview Video & Move/Resize Subtitles", content=root, size_hint=(0.96, 0.90))
+
+        def _save_and_close(*_):
+            self.sub_style = dict(st)
+            self.burn_sub_cb.active = True
+            self._save_config()
+            self._set_status_threadsafe(
+                f"Subtitle saved: Size {st['font_size']}, Pos ({int(st['pos_x']*100)}%, {int(st['pos_y']*100)}%)"
+            )
+            popup.dismiss()
+
+        btn_save = Button(text="Save & Enable Burn", background_color=get_color_from_hex("#10b981"), bold=True)
+        btn_close = Button(text="Cancel", size_hint_x=None, width=dp(90), background_color=get_color_from_hex("#475569"))
+        btn_save.bind(on_release=_save_and_close)
+        btn_close.bind(on_release=popup.dismiss)
+        act_row.add_widget(btn_save)
+        act_row.add_widget(btn_close)
+        root.add_widget(act_row)
+
+        popup.open()
+        Clock.schedule_once(_apply_sub_visual, 0.15)
+
     def _stop_job(self, *_):
         self.engine.cancel()
         self._set_status_threadsafe("Stopping...")
@@ -1019,6 +1302,72 @@ class KhmerDubApp(App):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _start_split_now(self, *_):
+        if self.is_busy:
+            return
+        videos = [p for p in self.video_paths if p and os.path.isfile(p)]
+        manual = self.video_input.text.strip()
+        if not videos and manual and os.path.isfile(manual):
+            videos = [manual]
+        if not videos:
+            self._show_popup("No Videos", "Tap '+ Add' to select 1 or more videos first.")
+            return
+        chunk_mins = parse_split_minutes(self.split_video_spinner.text)
+        if chunk_mins <= 0:
+            self._show_popup("Select Split Duration", "Choose 1 min, 3 min, 5 min, 10 min, 15 min, or 20 min first.")
+            return
+
+        out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
+        self._save_config()
+        self.engine.reset_cancel()
+        self._set_progress_range(0, 100, "")
+        self._set_progress_threadsafe(0, f"Splitting {len(videos)} video(s) every {chunk_mins} min...")
+        self._set_busy(True)
+
+        def _worker():
+            all_parts = []
+            exported = []
+            warns_all = []
+            uris_all = []
+            try:
+                total = len(videos)
+                for idx, vid in enumerate(videos, start=1):
+                    vname = os.path.basename(vid)
+                    p0 = ((idx - 1) / total) * 90.0
+                    p1 = (idx / total) * 90.0
+                    self._set_progress_range(p0, p1, f"[{idx}/{total}] ")
+                    self._set_progress_threadsafe(p0, f"[{idx}/{total}] Splitting {vname}...")
+                    parts = self.engine.split_video(vid, out_dir, chunk_minutes=chunk_mins)
+                    # Only export newly created split files (skip if already shorter than chunk)
+                    new_parts = [p for p in parts if os.path.abspath(p) != os.path.abspath(vid)]
+                    all_parts.extend(new_parts if new_parts else parts)
+                    if new_parts:
+                        saved, warns, uris = _export_to_public_downloads(new_parts)
+                        exported.extend(saved)
+                        warns_all.extend(warns)
+                        uris_all.extend(uris)
+
+                lines = [f"Split complete ({chunk_mins} min parts): {len(all_parts)} file(s)"]
+                if exported:
+                    lines.append("\nSaved to Gallery / Movies:\n" + "\n".join(exported[-10:]))
+                if warns_all:
+                    lines.append("\nNotes:\n" + "\n".join(warns_all[-3:]))
+                self._set_progress_threadsafe(100, f"Split done! ({len(all_parts)} part(s)) — 100%")
+                self._show_popup(
+                    "Split Done",
+                    "\n".join(lines),
+                    video_uri=uris_all[0] if uris_all else None,
+                )
+            except InterruptedError:
+                self._set_status_threadsafe("Split cancelled.")
+            except Exception as e:
+                self._set_status_threadsafe("Split failed.")
+                self._show_popup("Split Error", f"ERROR Split: {e}\n{traceback.format_exc()[-350:]}")
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _start_auto_batch(self, *_):
         if self.is_busy:
             return
@@ -1040,6 +1389,8 @@ class KhmerDubApp(App):
         model = self.gemini_model
         voice_mode = self.voice_spinner.text
         smart_rate_mode = self.smart_rate_spinner.text
+        orig_volume, duck_mute_pad = parse_orig_duck_mode(self.orig_duck_spinner.text)
+        split_mins = parse_split_minutes(self.split_video_spinner.text)
         burn = bool(self.burn_sub_cb.active)
         merge_all = bool(self.merge_all_cb.active)
         out_dir = _app_writable_output_dir(fallback_dir=self.user_data_dir)
@@ -1107,6 +1458,9 @@ class KhmerDubApp(App):
                         voice_mode=voice_mode,
                         burn_subtitles=burn,
                         smart_rate_mode=smart_rate_mode,
+                        orig_volume=orig_volume,
+                        duck_mute_pad=duck_mute_pad,
+                        sub_style=dict(self.sub_style),
                     )
                     if res.get("video"):
                         rendered_mp4s.append(res["video"])
@@ -1117,7 +1471,7 @@ class KhmerDubApp(App):
                     self._set_progress_range(e_start, e_end, prefix)
                     self._set_progress_threadsafe(e_start, f"{prefix}Exporting {vname}... ({int(round(e_start))}%)")
                     saved, warns, uris = _export_to_public_downloads(
-                        [res.get("video"), res.get("audio"), res.get("srt")],
+                        [res.get("video")],
                     )
                     exported_all.extend(saved)
                     export_warnings.extend(warns)
@@ -1136,9 +1490,26 @@ class KhmerDubApp(App):
                     export_warnings.extend(warns)
                     exported_video_uris.extend(uris)
 
+                split_created = []
+                if split_mins > 0:
+                    targets = [merged_path] if merged_path else rendered_mp4s
+                    for t_idx, target_vid in enumerate(targets, start=1):
+                        self._set_progress_range(95, 99, "")
+                        self._set_progress_threadsafe(95, f"Splitting output every {split_mins} min...")
+                        parts = self.engine.split_video(target_vid, out_dir, chunk_minutes=split_mins)
+                        new_parts = [p for p in parts if os.path.abspath(p) != os.path.abspath(target_vid)]
+                        if new_parts:
+                            split_created.extend(new_parts)
+                            saved, warns, uris = _export_to_public_downloads(new_parts)
+                            exported_all.extend(saved)
+                            export_warnings.extend(warns)
+                            exported_video_uris.extend(uris)
+
                 summary_lines = [f"Completed {len(rendered_mp4s)}/{total} video(s)!"]
+                if split_created:
+                    summary_lines.append(f"Split into {len(split_created)} part(s) ({split_mins} min each).")
                 if exported_all:
-                    summary_lines.append("\nSaved to Gallery / Downloads:\n" + "\n".join(exported_all[-8:]))
+                    summary_lines.append("\nSaved to Gallery / Movies:\n" + "\n".join(exported_all[-8:]))
                 elif rendered_mp4s:
                     summary_lines.append("\nSaved in app folder:\n" + "\n".join(rendered_mp4s[-4:]))
                 if merged_path:

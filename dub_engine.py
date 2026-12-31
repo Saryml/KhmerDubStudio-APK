@@ -135,6 +135,84 @@ SMART_RATE_MODES = [
     "Normal (+0%)",
 ]
 
+ORIG_DUCK_MODES = [
+    "Original Audio: 8% (Mute ±1s)",
+    "Original Audio: 9% (Mute ±1s)",
+    "Original Audio: 0% (Mute All)",
+    "Original Audio: 8% (No Mute)",
+    "Original Audio: 9% (No Mute)",
+]
+
+SPLIT_VIDEO_MODES = [
+    "No Split (Full Video)",
+    "Split: 1 min",
+    "Split: 3 min",
+    "Split: 5 min",
+    "Split: 10 min",
+    "Split: 15 min",
+    "Split: 20 min",
+]
+
+
+def parse_split_minutes(mode_text):
+    """Return chunk length in minutes (0 = no split)."""
+    m = re.search(r"(\d+)\s*min", str(mode_text or ""), re.IGNORECASE)
+    return int(m.group(1)) if m else 0
+
+
+DEFAULT_SUB_STYLE = {
+    "font_size": 24,
+    "pos_x": 0.50,
+    "pos_y": 0.85,
+    "color_hex": "#FFFF00",
+    "outline": 2,
+}
+
+
+def _hex_to_ass_color(hex_color):
+    s = (hex_color or "#FFFF00").strip().lstrip("#")
+    if len(s) != 6:
+        s = "FFFF00"
+    try:
+        r, g, b = s[0:2].upper(), s[2:4].upper(), s[4:6].upper()
+        return f"&H00{b}{g}{r}"
+    except Exception:
+        return "&H0000FFFF"
+
+
+def _format_ass_time(seconds):
+    total_cs = max(0, int(round(seconds * 100)))
+    hrs, rem = divmod(total_cs, 360000)
+    mins, rem = divmod(rem, 6000)
+    secs, cs = divmod(rem, 100)
+    return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
+
+
+def parse_orig_duck_mode(mode_text):
+    """Return (orig_volume_float, duck_mute_pad_seconds) from ORIG_DUCK_MODES label."""
+    s = (mode_text or "").strip()
+    if "0%" in s:
+        return 0.0, 0.0
+    vol = 0.09 if "9%" in s else 0.08
+    pad = 0.0 if "No Mute" in s else 1.0
+    return vol, pad
+
+
+def _merge_intervals(intervals):
+    if not intervals:
+        return []
+    ordered = sorted((max(0.0, float(a)), max(0.0, float(b))) for a, b in intervals if b > a)
+    if not ordered:
+        return []
+    merged = [list(ordered[0])]
+    for a, b in ordered[1:]:
+        if a <= merged[-1][1]:
+            if b > merged[-1][1]:
+                merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
 TIMED_LINE_RE = re.compile(r"^\[([^\[\]-]+)\s*-\s*([^\[\]]+)\]\s*(.+)$")
 SPEAKER_TAG_RE = re.compile(
     r"^(?:\s*\[(BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\]|\s*\((BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\)|\s*(BORA|DARA|BOPHA|YM|YF|OM|OF|M|F)\s*:)+\s*",
@@ -1176,16 +1254,211 @@ class KhmerDubEngine:
             f.write(content)
         return out_srt_path
 
+    def get_video_dimensions(self, path):
+        ffprobe = find_ffprobe()
+        if not ffprobe or not path or not os.path.isfile(path):
+            return 1080, 1920
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height",
+                    "-of", "csv=s=x:p=0", path,
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=_bundled_env(),
+            )
+            txt = (res.stdout or "").strip().splitlines()[0].strip()
+            if "x" in txt:
+                w, h = txt.split("x", 1)
+                wi, hi = int(w), int(h)
+                if wi > 0 and hi > 0:
+                    return wi, hi
+        except Exception:
+            pass
+        return 1080, 1920
+
+    def extract_preview_frame(self, video_path, out_jpg, time_sec=None):
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg binary (libffmpeg.so) is required for video preview.")
+        if not video_path or not os.path.isfile(video_path):
+            raise FileNotFoundError(f"Video not found: {video_path}")
+        dur = self._get_media_duration(video_path)
+        if time_sec is None:
+            t = max(0.0, dur * 0.2) if dur > 0.5 else 0.0
+        else:
+            t = max(0.0, min(float(time_sec), max(0.0, dur - 0.1))) if dur > 0.2 else max(0.0, float(time_sec))
+        os.makedirs(os.path.dirname(os.path.abspath(out_jpg)), exist_ok=True)
+        cmd = [
+            ffmpeg_bin, "-y", "-ss", f"{t:.2f}", "-i", video_path,
+            "-frames:v", "1", "-q:v", "3",
+            "-vf", "scale='min(960,iw)':-2",
+            out_jpg,
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=_bundled_env())
+        if res.returncode != 0 or not os.path.isfile(out_jpg) or os.path.getsize(out_jpg) < 100:
+            raise RuntimeError(f"Could not extract preview frame: {res.stderr.decode('utf-8', errors='replace')[-200:]}")
+        return out_jpg, dur, t
+
+    def save_ass(self, khmer_text, out_ass_path, width=1080, height=1920, sub_style=None):
+        st = dict(DEFAULT_SUB_STYLE)
+        if isinstance(sub_style, dict):
+            st.update(sub_style)
+        entries = parse_timed_lines(khmer_text)
+        w = max(320, int(width or 1080))
+        h = max(240, int(height or 1920))
+        base_fs = max(12.0, min(64.0, float(st.get("font_size", 24))))
+        # Scale consistently with the mobile preview box (referenced to 720px height)
+        ass_fs = max(16, int(round(base_fs * (h / 720.0))))
+        outline = max(0, min(8, int(round(float(st.get("outline", 2)) * (h / 720.0)))))
+        px = max(0, min(w, int(round(float(st.get("pos_x", 0.5)) * w))))
+        py = max(0, min(h, int(round(float(st.get("pos_y", 0.85)) * h))))
+        ass_col = _hex_to_ass_color(st.get("color_hex", "#FFFF00"))
+
+        header = (
+            "[Script Info]\n"
+            "ScriptType: v4.00+\n"
+            f"PlayResX: {w}\n"
+            f"PlayResY: {h}\n"
+            "WrapStyle: 0\n"
+            "ScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+            "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: Default,Noto Sans Khmer,{ass_fs},{ass_col},&H000000FF,&H00000000,&H64000000,"
+            f"-1,0,0,0,100,100,0,0,1,{outline},1,5,20,20,20,1\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        )
+        lines = []
+        for s_sec, e_sec, body in entries:
+            clean = sanitize_tts_text(body)
+            if not clean:
+                continue
+            clean_ass = clean.replace("{", "").replace("}", "").replace("\n", "\\N")
+            lines.append(
+                f"Dialogue: 0,{_format_ass_time(s_sec)},{_format_ass_time(e_sec)},Default,,0,0,0,,"
+                f"{{\\an5\\pos({px},{py})}}{clean_ass}"
+            )
+        with open(out_ass_path, "w", encoding="utf-8-sig") as f:
+            f.write(header + "\n".join(lines) + "\n")
+        return out_ass_path
+
+    def _build_ducked_orig_wav(self, ffmpeg_bin, video_path, out_wav, speech_intervals, base_vol=0.08, pad_sec=1.0, fade_sec=0.05):
+        """
+        Stream original video audio at base_vol (e.g. 0.08 or 0.09), completely muting
+        [start - pad_sec, end + pad_sec] around every translated Khmer clip with a smooth 50ms ramp.
+        """
+        mute_ranges = _merge_intervals([(s - pad_sec, e + pad_sec) for s, e in (speech_intervals or [])])
+        sr = 24000
+        ch = 2
+        frame_bytes = ch * 2
+        cmd = [
+            ffmpeg_bin, "-v", "error", "-i", video_path,
+            "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
+            "-ar", str(sr), "-ac", str(ch), "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+        wrote_any = False
+        cur_frame = 0
+        chunk_frames = 2400  # 100ms per chunk (fast & low RAM)
+        read_bytes = chunk_frames * frame_bytes
+        m_idx = 0
+        n_m = len(mute_ranges)
+        try:
+            with wave.open(out_wav, "wb") as wf:
+                wf.setnchannels(ch)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                while True:
+                    self._check_cancel()
+                    raw = proc.stdout.read(read_bytes)
+                    if not raw:
+                        break
+                    usable = (len(raw) // frame_bytes) * frame_bytes
+                    if usable <= 0:
+                        continue
+                    n_frames = usable // frame_bytes
+                    t0 = cur_frame / float(sr)
+                    t1 = (cur_frame + n_frames) / float(sr)
+                    cur_frame += n_frames
+                    wrote_any = True
+
+                    # Advance mute range pointer
+                    while m_idx < n_m and mute_ranges[m_idx][1] <= t0:
+                        m_idx += 1
+
+                    # Collect overlapping mute ranges for this 100ms chunk
+                    ov = []
+                    j = m_idx
+                    while j < n_m and mute_ranges[j][0] < t1:
+                        ov.append(mute_ranges[j])
+                        j += 1
+
+                    # Case 1: completely outside all mute intervals -> constant base_vol
+                    if not ov:
+                        samples = array.array("h")
+                        samples.frombytes(raw[:usable])
+                        scaled = array.array("h", (int(x * base_vol) for x in samples))
+                        wf.writeframes(scaled.tobytes())
+                        continue
+
+                    # Case 2: completely inside a mute interval (beyond fade edges) -> pure silence
+                    if len(ov) == 1 and ov[0][0] <= t0 - fade_sec and ov[0][1] >= t1 + fade_sec:
+                        wf.writeframes(b"\x00" * usable)
+                        continue
+
+                    # Case 3: edge/fade transition -> smooth 50ms linear ramp per frame
+                    samples = array.array("h")
+                    samples.frombytes(raw[:usable])
+                    for fi in range(n_frames):
+                        t = t0 + (fi / float(sr))
+                        gain = base_vol
+                        for ms, me in ov:
+                            if ms <= t <= me:
+                                gain = 0.0
+                                break
+                            if fade_sec > 0.0:
+                                if ms - fade_sec < t < ms:
+                                    g = base_vol * ((ms - t) / fade_sec)
+                                    if g < gain:
+                                        gain = g
+                                elif me < t < me + fade_sec:
+                                    g = base_vol * ((t - me) / fade_sec)
+                                    if g < gain:
+                                        gain = g
+                        idx0 = fi * ch
+                        if gain == 0.0:
+                            samples[idx0] = 0
+                            samples[idx0 + 1] = 0
+                        else:
+                            samples[idx0] = int(samples[idx0] * gain)
+                            samples[idx0 + 1] = int(samples[idx0 + 1] * gain)
+                    wf.writeframes(samples.tobytes())
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                proc.kill()
+        return wrote_any and os.path.isfile(out_wav) and os.path.getsize(out_wav) > 44
+
     def render_dub(
         self,
         video_path,
         khmer_text,
         out_dir,
         voice_mode=VOICE_MODES[0],
-        orig_volume=0.0,
+        orig_volume=0.08,
         ai_volume=1.2,
         burn_subtitles=False,
         smart_rate_mode=SMART_RATE_MODES[0],
+        duck_mute_pad=1.0,
+        sub_style=None,
     ):
         self._check_cancel()
         if edge_tts is None:
@@ -1200,7 +1473,7 @@ class KhmerDubEngine:
         work_dir = os.path.join(out_dir, f".tmp_{uuid.uuid4().hex[:8]}")
         os.makedirs(work_dir, exist_ok=True)
 
-        srt_path = os.path.join(out_dir, f"{base}_khmer.srt")
+        srt_path = os.path.join(work_dir if has_video else out_dir, f"{base}_khmer.srt")
         self.save_srt(khmer_text, srt_path)
         self._log(f"Saved Khmer subtitles: {srt_path}")
 
@@ -1281,6 +1554,7 @@ class KhmerDubEngine:
             total_samples = int(round(total_dur * sr))
             voice_wav = os.path.join(work_dir, "voice_track.wav")
             buf = bytearray(total_samples * 2)
+            speech_intervals = []
 
             n_clips = max(1, len(clips))
             for c_idx, (clip_p, s_sec, _) in enumerate(clips, start=1):
@@ -1318,6 +1592,9 @@ class KhmerDubEngine:
                         pcm = proc2.stdout
                 start_byte = int(round(s_sec * sr)) * 2
                 usable = (len(pcm) // 2) * 2
+                actual_dur = (usable // 2) / float(sr)
+                if actual_dur > 0.05:
+                    speech_intervals.append((s_sec, s_sec + actual_dur))
                 # Dynamically extend buffer so the ending of the clip (even the last line) is never chopped
                 needed = start_byte + usable
                 if needed > len(buf):
@@ -1341,25 +1618,51 @@ class KhmerDubEngine:
                 wf.setframerate(sr)
                 wf.writeframes(buf)
 
-            out_m4a = os.path.join(out_dir, f"{base}_khmer.m4a")
+            out_m4a = os.path.join(work_dir if has_video else out_dir, f"{base}_khmer.m4a")
             out_mp4 = os.path.join(out_dir, f"{base}_khmer.mp4")
 
-            if orig_volume > 0.01 and has_video:
-                self._progress(84, "Encoding mixed audio (.m4a)")
+            if orig_volume > 0.001 and has_video:
+                orig_duck_wav = None
+                if duck_mute_pad > 0.0 and speech_intervals:
+                    self._progress(82, f"Ducking original audio ({int(round(orig_volume * 100))}%, mute ±{duck_mute_pad:g}s)")
+                    self._status(f"Ducking original audio ({int(round(orig_volume * 100))}%, mute ±{duck_mute_pad:g}s)...")
+                    cand_wav = os.path.join(work_dir, "orig_ducked.wav")
+                    try:
+                        if self._build_ducked_orig_wav(
+                            ffmpeg_bin, video_path, cand_wav, speech_intervals,
+                            base_vol=orig_volume, pad_sec=duck_mute_pad, fade_sec=0.05,
+                        ):
+                            orig_duck_wav = cand_wav
+                    except InterruptedError:
+                        raise
+                    except Exception as de_err:
+                        self._log(f"Ducking fallback to constant volume: {de_err}")
+
+                self._progress(85, "Encoding mixed audio (.m4a)")
                 self._status("Encoding mixed audio (.m4a)...")
-                fc = (
-                    f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_volume:.2f}[a0];"
-                    f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a1];"
-                    f"[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
-                )
+                if orig_duck_wav:
+                    fc = (
+                        "[0:a]aformat=sample_rates=44100:channel_layouts=stereo[a0];"
+                        "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a1];"
+                        "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
+                    )
+                    in_src = orig_duck_wav
+                else:
+                    fc = (
+                        f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_volume:.3f}[a0];"
+                        "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a1];"
+                        "[a0][a1]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
+                    )
+                    in_src = video_path
                 res_a = subprocess.run(
                     [
-                        ffmpeg_bin, "-y", "-i", video_path, "-i", voice_wav,
+                        ffmpeg_bin, "-y", "-i", in_src, "-i", voice_wav,
                         "-filter_complex", fc, "-map", "[aout]",
                         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
                         out_m4a,
                     ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,env=_bundled_env())
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env(),
+                )
                 if res_a.returncode != 0 or not os.path.exists(out_m4a) or os.path.getsize(out_m4a) == 0:
                     raise RuntimeError(f"FFmpeg audio mix failed: {res_a.stderr.decode('utf-8', errors='replace')[-250:]}")
             else:
@@ -1382,11 +1685,14 @@ class KhmerDubEngine:
             self._progress(92, "Merging audio into video")
             self._status("Merging dubbed audio into video...")
             if burn_subtitles:
-                esc_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                vw, vh = self.get_video_dimensions(video_path)
+                ass_path = os.path.join(work_dir, "styled_sub.ass")
+                self.save_ass(khmer_text, ass_path, width=vw, height=vh, sub_style=sub_style)
+                esc_ass = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                 fonts_dir = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                 cmd_v = [
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
-                    "-vf", f"subtitles='{esc_srt}':fontsdir='{fonts_dir}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H0000FFFF,Outline=2'",
+                    "-vf", f"subtitles='{esc_ass}':fontsdir='{fonts_dir}'",
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "copy", "-shortest", "-movflags", "+faststart",
@@ -1418,7 +1724,7 @@ class KhmerDubEngine:
 
             self._progress(100, "Render complete")
             self._log(f"Rendered video saved: {out_mp4}")
-            return {"srt": srt_path, "audio": out_m4a, "video": out_mp4}
+            return {"srt": None, "audio": None, "video": out_mp4}
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1481,3 +1787,85 @@ class KhmerDubEngine:
                     os.remove(list_txt)
                 except OSError:
                     pass
+
+    def split_video(self, video_path, out_dir, chunk_minutes=5):
+        """Split a video into equal-duration MP4 parts (fast stream-copy first, re-encode fallback)."""
+        self._check_cancel()
+        if not video_path or not os.path.isfile(video_path):
+            raise FileNotFoundError(f"Video not found: {video_path}")
+        mins = int(chunk_minutes or 0)
+        if mins <= 0:
+            return [video_path]
+
+        seg_sec = mins * 60
+        dur = self._get_media_duration(video_path)
+        if 0.0 < dur <= seg_sec + 1.0:
+            self._log(f"Video ({dur:.1f}s) is already shorter than {mins} min; no split needed.")
+            self._progress(100, f"No split needed (<= {mins}m)")
+            return [video_path]
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg binary (libffmpeg.so) is required to split videos.")
+
+        os.makedirs(out_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(video_path))[0]
+        # Avoid colliding with old parts from a previous run
+        part_prefix = f"{stem}_{mins}m_part"
+        for old_f in os.listdir(out_dir):
+            if old_f.startswith(part_prefix) and old_f.endswith(".mp4"):
+                try:
+                    os.remove(os.path.join(out_dir, old_f))
+                except OSError:
+                    pass
+        pattern = os.path.join(out_dir, f"{part_prefix}%02d.mp4")
+
+        self._progress(20, f"Splitting video every {mins} min (fast copy)")
+        self._status(f"Splitting video every {mins} min...")
+        cmd_copy = [
+            ffmpeg_bin, "-y", "-i", video_path,
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c", "copy",
+            "-f", "segment", "-segment_time", str(seg_sec),
+            "-segment_start_number", "1", "-reset_timestamps", "1",
+            "-movflags", "+faststart",
+            pattern,
+        ]
+        res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+        parts = sorted(
+            os.path.join(out_dir, fn)
+            for fn in os.listdir(out_dir)
+            if fn.startswith(part_prefix) and fn.endswith(".mp4")
+            and os.path.getsize(os.path.join(out_dir, fn)) > 0
+        )
+        if res.returncode == 0 and parts:
+            self._progress(100, f"Split into {len(parts)} part(s)")
+            self._log(f"Split complete (fast copy): {len(parts)} part(s)")
+            return parts
+
+        self._progress(55, f"Splitting every {mins} min (re-encoding)")
+        self._status(f"Re-encoding split parts ({mins} min)...")
+        cmd_enc = [
+            ffmpeg_bin, "-y", "-i", video_path,
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+            "-force_key_frames", f"expr:gte(t,n_forced*{seg_sec})",
+            "-f", "segment", "-segment_time", str(seg_sec),
+            "-segment_start_number", "1", "-reset_timestamps", "1",
+            "-movflags", "+faststart",
+            pattern,
+        ]
+        res2 = subprocess.run(cmd_enc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+        parts = sorted(
+            os.path.join(out_dir, fn)
+            for fn in os.listdir(out_dir)
+            if fn.startswith(part_prefix) and fn.endswith(".mp4")
+            and os.path.getsize(os.path.join(out_dir, fn)) > 0
+        )
+        if res2.returncode != 0 or not parts:
+            err_tail = res2.stderr.decode("utf-8", errors="replace").strip()[-260:]
+            raise RuntimeError(f"FFmpeg split failed: {err_tail}")
+        self._progress(100, f"Split into {len(parts)} part(s)")
+        self._log(f"Split complete (re-encoded): {len(parts)} part(s)")
+        return parts
