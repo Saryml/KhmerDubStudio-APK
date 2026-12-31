@@ -54,11 +54,13 @@ TRANSCRIBE_ENGINES = [
 WHISPER_MODEL_OPTIONS = [
     "tiny (75 MB - Fast)",
     "base (142 MB - Balanced)",
+    "small (466 MB - Accurate)",
 ]
 
 WHISPER_MODEL_URLS = {
     "tiny": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
     "base": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+    "small": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
 }
 
 WHISPER_LANGS = ["zh", "auto", "en", "ja", "ko", "th", "km"]
@@ -403,7 +405,11 @@ def find_whisper():
 
 def _whisper_model_key(option_text):
     low = (option_text or "tiny").strip().lower()
-    return "base" if low.startswith("base") else "tiny"
+    if low.startswith("small"):
+        return "small"
+    if low.startswith("base"):
+        return "base"
+    return "tiny"
 
 
 def _parse_srt_or_whisper_stdout(raw_text):
