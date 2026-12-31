@@ -788,7 +788,8 @@ class KhmerDubEngine:
             self._log(f"Extracting 16 kHz mono WAV for offline Whisper using {ffmpeg_bin}...")
             cmd_ff = [
                 ffmpeg_bin, "-y", "-i", video_path,
-                "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                "-vn", "-af", "aresample=async=1:first_pts=0",
+                "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
                 wav_path,
             ]
             proc_ff = subprocess.run(cmd_ff, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
@@ -858,7 +859,8 @@ class KhmerDubEngine:
             self._log(f"Extracting compact mono AAC audio using {ffmpeg_bin}...")
             cmd = [
                 ffmpeg_bin, "-y", "-i", video_path,
-                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
+                "-vn", "-af", "aresample=async=1:first_pts=0",
+                "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
                 extracted_m4a,
             ]
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
@@ -873,7 +875,8 @@ class KhmerDubEngine:
                 extracted_wav = os.path.join(work_dir, f"transcribe_{uuid.uuid4().hex[:8]}.wav")
                 cmd_w = [
                     ffmpeg_bin, "-y", "-i", video_path,
-                    "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+                    "-vn", "-af", "aresample=async=1:first_pts=0",
+                    "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
                     extracted_wav,
                 ]
                 proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
@@ -896,7 +899,7 @@ class KhmerDubEngine:
                 "[2.50 - 5.10] [F] Next spoken text here\n"
                 "Rules:\n"
                 "- Use [M] for male voices (men/boys/elders) and [F] for female voices (women/girls).\n"
-                "- Timestamps must be in seconds with 2 decimals, ascending, accurate to when speech starts/ends.\n"
+                "- Timestamps must be exact speech start/end seconds from 0.00s of the audio file with 2 decimals, ascending. Never shift, skip silence offsets, or estimate durations.\n"
                 "- Do NOT include markdown, code fences, numbering, or commentary.\n"
                 "- Skip background music, coughing, laughter, and non-verbal SFX."
             )
@@ -1411,7 +1414,8 @@ class KhmerDubEngine:
         frame_bytes = ch * 2
         cmd = [
             ffmpeg_bin, "-v", "error", "-i", video_path,
-            "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
+            "-vn", "-af", "aresample=async=1:first_pts=0",
+            "-f", "s16le", "-acodec", "pcm_s16le",
             "-ar", str(sr), "-ac", str(ch), "pipe:1",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
