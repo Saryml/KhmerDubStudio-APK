@@ -1054,6 +1054,44 @@ class KhmerDubApp(App):
         batch_row.add_widget(merge_wrap)
         body.add_widget(batch_row)
 
+        # Inline YouTube / Bilibili downloader row (read-only box, Paste overwrites old URL)
+        dl_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        self.dl_url_input = TextInput(
+            text="",
+            hint_text="Tap Paste for YT / Bilibili URL",
+            multiline=False,
+            readonly=True,
+            disabled=True,
+            allow_copy=False,
+            use_bubble=False,
+            use_handles=False,
+            background_color=get_color_from_hex("#0b1120"),
+            foreground_color=get_color_from_hex("#f8fafc"),
+            disabled_foreground_color=get_color_from_hex("#e2e8f0"),
+        )
+        btn_dl_paste = Button(
+            text="Paste",
+            size_hint_x=None,
+            width=dp(66),
+            font_size="12sp",
+            bold=True,
+            background_color=get_color_from_hex("#0284c7"),
+        )
+        self.btn_dl_url = Button(
+            text="Download",
+            size_hint_x=None,
+            width=dp(88),
+            font_size="12sp",
+            bold=True,
+            background_color=get_color_from_hex("#059669"),
+        )
+        btn_dl_paste.bind(on_release=self._paste_dl_url)
+        self.btn_dl_url.bind(on_release=self._start_download_url_inline)
+        dl_row.add_widget(self.dl_url_input)
+        dl_row.add_widget(btn_dl_paste)
+        dl_row.add_widget(self.btn_dl_url)
+        body.add_widget(dl_row)
+
         # 5. Step-by-step progress bar + percentage + status
         prog_wrap = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(52), spacing=dp(2))
         prog_row = BoxLayout(size_hint_y=None, height=dp(20), spacing=dp(6))
@@ -1089,17 +1127,10 @@ class KhmerDubApp(App):
             background_color=get_color_from_hex("#2563eb"),
         )
         self.btn_check_update.bind(on_release=self._start_check_update)
-        self.btn_dl_url = Button(
-            text="Download YT/Bili",
-            size_hint_x=None,
-            width=dp(118),
-            font_size="11sp",
-            bold=True,
-            background_color=get_color_from_hex("#059669"),
-        )
-        self.btn_dl_url.bind(on_release=self._open_download_url_popup)
+        self.status_label.shorten = True
+        self.status_label.shorten_from = "right"
+        self.status_label.bind(size=lambda inst, sz: setattr(inst, "text_size", (sz[0], sz[1])))
         status_row.add_widget(self.status_label)
-        status_row.add_widget(self.btn_dl_url)
         status_row.add_widget(self.btn_check_update)
         prog_wrap.add_widget(status_row)
         root.add_widget(prog_wrap)
@@ -1712,106 +1743,57 @@ class KhmerDubApp(App):
         popup.open()
         Clock.schedule_once(_apply_all_visual, 0.15)
 
-    def _open_download_url_popup(self, *_):
+    def _paste_dl_url(self, *_):
+        try:
+            raw = Clipboard.paste() or ""
+        except Exception:
+            raw = ""
+        url = str(raw).strip().replace("\r", "").replace("\n", "")
+        if not url:
+            self._set_status_threadsafe("Clipboard is empty — nothing pasted.")
+            return
+        self.dl_url_input.text = url
+        self._set_status_threadsafe("URL pasted! Tap Download.")
+
+    def _start_download_url_inline(self, *_):
         if self.is_busy:
             self._set_status_threadsafe("Wait for current task to finish first.")
             return
-        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(10))
-        box.add_widget(Label(
-            text="Paste YouTube or Bilibili video URL:",
-            size_hint_y=None,
-            height=dp(24),
-            font_size="12sp",
-            color=get_color_from_hex("#cbd5e1"),
-            halign="left",
-        ))
-        url_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        url_input = TextInput(
-            text="",
-            hint_text="https://youtu.be/... or https://b23.tv/...",
-            multiline=False,
-            background_color=get_color_from_hex("#0b1120"),
-            foreground_color=get_color_from_hex("#f8fafc"),
-        )
-        btn_paste = Button(
-            text="Paste",
-            size_hint_x=None,
-            width=dp(70),
-            background_color=get_color_from_hex("#0284c7"),
-            bold=True,
-            font_size="12sp",
-        )
-        def _do_paste(*_):
+        url = self.dl_url_input.text.strip()
+        if not url:
+            self._set_status_threadsafe("Tap Paste first to add a YT/Bilibili URL.")
+            return
+        self.engine.reset_cancel()
+        self._set_progress_range(0, 100, "")
+        self._set_progress_threadsafe(0, "Starting download...")
+        self._set_busy(True)
+
+        def _dl_worker():
             try:
-                txt = (Clipboard.paste() or "").strip()
-            except Exception:
-                txt = ""
-            if txt:
-                url_input.text = txt
-        btn_paste.bind(on_release=_do_paste)
-        url_row.add_widget(url_input)
-        url_row.add_widget(btn_paste)
-        box.add_widget(url_row)
+                out_dir = _picked_videos_dir(fallback_dir=self.user_data_dir)
+                mp4_path, title = self.engine.download_video_url(url, out_dir)
+                def _add_to_queue(*_):
+                    if mp4_path not in self.video_paths:
+                        self.video_paths.append(mp4_path)
+                    self.video_path = self.video_paths[0]
+                    self.video_input.text = self.video_path
+                    self._refresh_video_queue_ui()
+                Clock.schedule_once(_add_to_queue, 0)
+                saved, warns, uris = _export_to_public_downloads([mp4_path])
+                msg = f"Downloaded: {title}\nAdded to queue ready to dub!"
+                if saved:
+                    msg += f"\n\nSaved to Gallery / Movies:\n{saved[-1]}"
+                self._set_progress_threadsafe(100, "Download complete! Added to queue.")
+                self._show_popup("Download Done", msg, video_uri=uris[-1] if uris else None)
+            except InterruptedError:
+                self._set_status_threadsafe("Download cancelled.")
+            except Exception as e:
+                self._set_status_threadsafe("Download failed.")
+                self._show_popup("Download Error", str(e))
+            finally:
+                self._set_busy(False)
 
-        act_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
-        btn_dl = Button(
-            text="Download & Add",
-            background_color=get_color_from_hex("#10b981"),
-            bold=True,
-        )
-        btn_cancel = Button(
-            text="Cancel",
-            size_hint_x=None,
-            width=dp(90),
-            background_color=get_color_from_hex("#475569"),
-        )
-        act_row.add_widget(btn_dl)
-        act_row.add_widget(btn_cancel)
-        box.add_widget(act_row)
-
-        popup = Popup(title="Download YouTube / Bilibili", content=box, size_hint=(0.94, 0.36))
-
-        def _go(*_):
-            url = url_input.text.strip()
-            if not url:
-                self._set_status_threadsafe("Paste a YouTube or Bilibili URL first.")
-                return
-            popup.dismiss()
-            self.engine.reset_cancel()
-            self._set_progress_range(0, 100, "")
-            self._set_progress_threadsafe(0, "Starting download...")
-            self._set_busy(True)
-
-            def _dl_worker():
-                try:
-                    out_dir = _picked_videos_dir(fallback_dir=self.user_data_dir)
-                    mp4_path, title = self.engine.download_video_url(url, out_dir)
-                    def _add_to_queue(*_):
-                        if mp4_path not in self.video_paths:
-                            self.video_paths.append(mp4_path)
-                        self.video_path = self.video_paths[0]
-                        self.video_input.text = self.video_path
-                        self._refresh_video_queue_ui()
-                    Clock.schedule_once(_add_to_queue, 0)
-                    saved, warns, uris = _export_to_public_downloads([mp4_path])
-                    msg = f"Downloaded: {title}\nAdded to queue ready to dub!"
-                    if saved:
-                        msg += f"\n\nSaved to Gallery / Movies:\n{saved[-1]}"
-                    self._set_progress_threadsafe(100, "Download complete! Added to queue.")
-                    self._show_popup("Download Done", msg, video_uri=uris[-1] if uris else None)
-                except InterruptedError:
-                    self._set_status_threadsafe("Download cancelled.")
-                except Exception as e:
-                    self._set_status_threadsafe("Download failed.")
-                    self._show_popup("Download Error", str(e))
-                finally:
-                    self._set_busy(False)
-
-            threading.Thread(target=_dl_worker, daemon=True).start()
-
-        btn_dl.bind(on_release=_go)
-        btn_cancel.bind(on_release=popup.dismiss)
-        popup.open()
+        threading.Thread(target=_dl_worker, daemon=True).start()
 
     def _start_check_update(self, *_):
         if self.is_busy:
