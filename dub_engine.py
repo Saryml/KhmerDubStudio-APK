@@ -2167,10 +2167,101 @@ class KhmerDubEngine:
                 return m.group(1)
         return None
 
+    def _find_cookies_file(self, out_dir):
+        candidates = [
+            os.path.join(out_dir, "cookies.txt"),
+            os.path.join(os.path.dirname(os.path.abspath(out_dir)), "cookies.txt"),
+            "/sdcard/Download/cookies.txt",
+            "/sdcard/Download/KhmerDubStudio/cookies.txt",
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p) and os.path.getsize(p) > 20:
+                return p
+        return None
+
+    def _download_with_ytdlp(self, url, out_dir, label="YouTube"):
+        import yt_dlp
+
+        os.makedirs(out_dir, exist_ok=True)
+        ffmpeg_bin = find_ffmpeg()
+        cookies_path = self._find_cookies_file(out_dir)
+
+        def _hook(d):
+            self._check_cancel()
+            status = d.get("status")
+            if status == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                done = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = 5.0 + (done / float(total)) * 88.0
+                    self._progress(pct, f"{label}: {int(done * 100 / total)}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)")
+            elif status == "finished":
+                self._progress(94, f"Finalizing {label} MP4")
+
+        ydl_opts = {
+            "format": "best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "outtmpl": os.path.join(out_dir, "%(title).60s_%(id)s.%(ext)s"),
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "retries": 3,
+            "fragment_retries": 3,
+            "http_chunk_size": 4 * 1024 * 1024,
+            "progress_hooks": [_hook],
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios", "mweb", "web"],
+                }
+            },
+        }
+        if ffmpeg_bin:
+            ydl_opts["ffmpeg_location"] = ffmpeg_bin
+        if cookies_path:
+            ydl_opts["cookiefile"] = cookies_path
+            self._log(f"Using cookies.txt: {cookies_path}")
+
+        self._progress(4, f"Fetching {label} info (yt-dlp)")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("yt-dlp returned no video info.")
+            title = info.get("title") or info.get("id") or "video"
+            final_path = ""
+            req_dls = info.get("requested_downloads") or []
+            if req_dls and req_dls[0].get("filepath"):
+                final_path = req_dls[0]["filepath"]
+            if not final_path or not os.path.isfile(final_path):
+                final_path = ydl.prepare_filename(info)
+            if not os.path.isfile(final_path):
+                stem = os.path.splitext(final_path)[0]
+                if os.path.isfile(stem + ".mp4"):
+                    final_path = stem + ".mp4"
+            if not os.path.isfile(final_path) or os.path.getsize(final_path) < 1024:
+                raise RuntimeError("yt-dlp finished but output MP4 was not found.")
+            self._progress(100, f"{label} download complete")
+            return final_path, title
+
     def _download_youtube(self, url, out_dir):
         vid = self._extract_youtube_id(url)
         if not vid:
             raise ValueError("Invalid YouTube link. Paste a youtube.com or youtu.be link.")
+
+        ytdlp_err = None
+        try:
+            import yt_dlp  # noqa: F401
+            has_ytdlp = True
+        except ImportError:
+            has_ytdlp = False
+
+        if has_ytdlp:
+            try:
+                return self._download_with_ytdlp(f"https://www.youtube.com/watch?v={vid}", out_dir, label="YouTube")
+            except InterruptedError:
+                raise
+            except Exception as e:
+                ytdlp_err = f"[yt-dlp] {e}"
+                self._log(f"yt-dlp failed, falling back to InnerTube: {e}")
 
         self._progress(8, "Fetching YouTube video info")
         api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
@@ -2453,7 +2544,9 @@ class KhmerDubEngine:
             except Exception as e:
                 errors.append(f"[{client_name}/{stage}] {e}")
 
-        detail = "\n".join(errors[-5:]) if errors else "No working YouTube client found."
+        if ytdlp_err:
+            errors.insert(0, ytdlp_err)
+        detail = "\n".join(errors[-6:]) if errors else "No working YouTube client found."
         raise RuntimeError(f"YouTube download failed (PO Token / 403):\n{detail}")
 
     def download_video_url(self, url, out_dir):
