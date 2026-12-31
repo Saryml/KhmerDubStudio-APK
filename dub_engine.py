@@ -2178,21 +2178,19 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
-                    "X-YouTube-Client-Name": "28",
-                    "X-YouTube-Client-Version": "1.60.19",
-                    "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip",
+                    "X-YouTube-Client-Name": "101",
+                    "X-YouTube-Client-Version": "0.1",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
                 },
                 {
                     "context": {
                         "client": {
-                            "clientName": "ANDROID_VR",
-                            "clientVersion": "1.60.19",
-                            "deviceMake": "Oculus",
-                            "deviceModel": "Quest 3",
-                            "androidSdkVersion": 32,
-                            "osName": "Android",
-                            "osVersion": "12L",
+                            "clientName": "VISIONOS",
+                            "clientVersion": "0.1",
+                            "deviceMake": "Apple",
+                            "deviceModel": "RealityDevice14,1",
+                            "osName": "visionOS",
+                            "osVersion": "1.3.21O771",
                             "hl": "en",
                             "gl": "US",
                         }
@@ -2205,7 +2203,54 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
+                    "X-YouTube-Client-Name": "3",
+                    "X-YouTube-Client-Version": "20.10.38",
+                    "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "androidSdkVersion": 30,
+                            "osName": "Android",
+                            "osVersion": "11",
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
+                    "X-YouTube-Client-Name": "56",
+                    "X-YouTube-Client-Version": "2.20250312.04.00",
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                },
+                {
+                    "context": {
+                        "client": {
+                            "clientName": "WEB_EMBEDDED_PLAYER",
+                            "clientVersion": "2.20250312.04.00",
+                            "hl": "en",
+                            "gl": "US",
+                        },
+                        "thirdParty": {
+                            "embedUrl": "https://www.youtube.com/",
+                        },
+                    },
+                    "videoId": vid,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+            ),
+            (
+                {
+                    "Content-Type": "application/json",
                     "X-YouTube-Client-Name": "5",
                     "X-YouTube-Client-Version": "20.10.4",
                     "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
@@ -2231,19 +2276,20 @@ class KhmerDubEngine:
             (
                 {
                     "Content-Type": "application/json",
-                    "Origin": "https://www.youtube.com",
-                    "X-YouTube-Client-Name": "3",
-                    "X-YouTube-Client-Version": "20.10.38",
-                    "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                    "X-YouTube-Client-Name": "28",
+                    "X-YouTube-Client-Version": "1.60.19",
+                    "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip",
                 },
                 {
                     "context": {
                         "client": {
-                            "clientName": "ANDROID",
-                            "clientVersion": "20.10.38",
-                            "androidSdkVersion": 30,
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.60.19",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "androidSdkVersion": 32,
                             "osName": "Android",
-                            "osVersion": "11",
+                            "osVersion": "12L",
                             "hl": "en",
                             "gl": "US",
                         }
@@ -2255,7 +2301,8 @@ class KhmerDubEngine:
             ),
         ]
         ffmpeg_bin = find_ffmpeg()
-        last_err = None
+        errors = []
+        visitor_data = ""
         for hdrs, payload in clients:
             client_name = ((payload.get("context") or {}).get("client") or {}).get("clientName", "CLIENT")
             stage = "player"
@@ -2267,6 +2314,8 @@ class KhmerDubEngine:
                     "X-YouTube-Client-Version": hdrs.get("X-YouTube-Client-Version", ""),
                     "User-Agent": hdrs.get("User-Agent", ""),
                 }
+                if visitor_data:
+                    req_hdrs["X-Goog-Visitor-Id"] = visitor_data
                 req = urllib.request.Request(
                     api_url,
                     data=data,
@@ -2275,10 +2324,13 @@ class KhmerDubEngine:
                 )
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     info = json.loads(resp.read().decode("utf-8", errors="replace"))
+                vd = (info.get("responseContext") or {}).get("visitorData")
+                if vd:
+                    visitor_data = vd
                 play_status = (info.get("playabilityStatus") or {}).get("status")
                 if play_status != "OK":
                     reason = (info.get("playabilityStatus") or {}).get("reason") or play_status
-                    last_err = f"YouTube unavailable: {reason}"
+                    errors.append(f"[{client_name}/player] {reason}")
                     continue
                 sd = info.get("streamingData") or {}
                 title = (info.get("videoDetails") or {}).get("title") or f"youtube_{vid}"
@@ -2289,6 +2341,8 @@ class KhmerDubEngine:
                     "Accept": "*/*",
                     "Accept-Encoding": "identity",
                 }
+                if visitor_data:
+                    dl_hdrs["X-Goog-Visitor-Id"] = visitor_data
 
                 # 1. Try progressive MP4 (single combined video+audio stream)
                 formats = sd.get("formats") or []
@@ -2300,11 +2354,16 @@ class KhmerDubEngine:
                     stage = "stream"
                     mp4_fmts.sort(key=lambda x: (0 if int(x.get("height") or 0) <= 720 else 1, -int(x.get("height") or 0)))
                     stream_url = mp4_fmts[0]["url"]
-                    self._download_stream_to_file(
-                        stream_url, out_mp4, headers=dl_hdrs, prog_start=12, prog_end=98, label="YouTube MP4"
-                    )
-                    self._progress(100, "YouTube download complete")
-                    return out_mp4, title
+                    try:
+                        self._download_stream_to_file(
+                            stream_url, out_mp4, headers=dl_hdrs, prog_start=12, prog_end=98, label="YouTube MP4"
+                        )
+                        self._progress(100, "YouTube download complete")
+                        return out_mp4, title
+                    except InterruptedError:
+                        raise
+                    except Exception as e_prog:
+                        errors.append(f"[{client_name}/prog] {e_prog}")
 
                 # 2. Fallback: adaptiveFormats (separate MP4 video + M4A audio) muxed via bundled FFmpeg
                 adaptive = sd.get("adaptiveFormats") or []
@@ -2318,7 +2377,6 @@ class KhmerDubEngine:
                         if f.get("url") and "audio/mp4" in str(f.get("mimeType") or "").lower()
                     ]
                     if v_fmts and a_fmts:
-                        # Prefer H.264 (avc1) for widest Android compatibility and <= 720p
                         v_fmts.sort(
                             key=lambda x: (
                                 0 if "avc1" in str(x.get("mimeType") or "").lower() else 1,
@@ -2352,7 +2410,11 @@ class KhmerDubEngine:
                             if res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
                                 self._progress(100, "YouTube download complete")
                                 return out_mp4, title
-                            last_err = f"FFmpeg YouTube mux failed: {res.stderr.decode('utf-8', errors='replace')[-200:]}"
+                            errors.append(f"[{client_name}/mux] {res.stderr.decode('utf-8', errors='replace')[-160:]}")
+                        except InterruptedError:
+                            raise
+                        except Exception as e_ad:
+                            errors.append(f"[{client_name}/adaptive] {e_ad}")
                         finally:
                             for tp in (tmp_v, tmp_a):
                                 if os.path.exists(tp):
@@ -2360,22 +2422,39 @@ class KhmerDubEngine:
                                         os.remove(tp)
                                     except OSError:
                                         pass
-                        continue
 
-                # Report why no usable stream was found
-                has_cipher = any(f.get("signatureCipher") or f.get("cipher") for f in (formats + adaptive))
-                if has_cipher:
-                    last_err = "YouTube returned encrypted stream URLs (signatureCipher) for this video."
-                elif adaptive and not ffmpeg_bin:
-                    last_err = "Only separate YouTube streams were returned, and FFmpeg is not available to merge them."
-                else:
-                    last_err = "No direct MP4 stream found (YouTube may require yt-dlp for this video)."
-                continue
+                # 3. Fallback: HLS manifest via bundled FFmpeg
+                hls_url = sd.get("hlsManifestUrl")
+                if ffmpeg_bin and hls_url:
+                    stage = "hls"
+                    self._progress(20, f"Downloading YouTube HLS ({client_name})")
+                    cmd_hls = [
+                        ffmpeg_bin, "-y",
+                        "-user_agent", dl_hdrs.get("User-Agent", ""),
+                        "-i", hls_url,
+                        "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                        "-movflags", "+faststart",
+                        out_mp4,
+                    ]
+                    res_hls = subprocess.run(cmd_hls, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+                    if res_hls.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                        self._progress(100, "YouTube download complete")
+                        return out_mp4, title
+                    errors.append(f"[{client_name}/hls] FFmpeg failed")
+
+                if not mp4_fmts and not (ffmpeg_bin and adaptive) and not (ffmpeg_bin and hls_url):
+                    has_cipher = any(f.get("signatureCipher") or f.get("cipher") for f in (formats + adaptive))
+                    if has_cipher:
+                        errors.append(f"[{client_name}] encrypted URLs (signatureCipher)")
+                    else:
+                        errors.append(f"[{client_name}] no usable MP4 stream")
             except InterruptedError:
                 raise
             except Exception as e:
-                last_err = f"[{client_name}/{stage}] {e}"
-        raise RuntimeError(last_err or "Could not download this YouTube video (requires yt-dlp).")
+                errors.append(f"[{client_name}/{stage}] {e}")
+
+        detail = "\n".join(errors[-5:]) if errors else "No working YouTube client found."
+        raise RuntimeError(f"YouTube download failed (PO Token / 403):\n{detail}")
 
     def download_video_url(self, url, out_dir):
         """Download a video MP4 from YouTube or Bilibili without external pip libraries."""
