@@ -160,6 +160,9 @@ jobs:
           recipe = AiohttpRecipe()
           EOF
 
+      - name: Remove stale pip venv restored from cache
+        run: rm -rf .buildozer/android/platform/build-*/build/venv
+
       - name: Build Debug APK
         run: |
           set -o pipefail
