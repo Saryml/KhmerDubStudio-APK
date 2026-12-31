@@ -555,11 +555,13 @@ def _copy_content_uri_to_local(context, uri, out_dir):
         display_name += ".mp4"
 
     os.makedirs(out_dir, exist_ok=True)
+    # Always keep the exact original video filename (replace any old cached copy)
     dst_path = os.path.join(out_dir, display_name)
-    # If a different video already exists with the exact same name, make unique
     if os.path.exists(dst_path):
-        stem, ext = os.path.splitext(display_name)
-        dst_path = os.path.join(out_dir, f"{stem}_{int(time.time())}{ext}")
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
 
     copied_ok = False
     last_err = None
