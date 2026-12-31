@@ -789,7 +789,7 @@ class KhmerDubApp(App):
         # 4. One-click Dub & Batch action
         batch_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         self.btn_auto_batch = Button(
-            text="Auto Run Batch (All Videos)",
+            text="START (all video)",
             background_color=get_color_from_hex("#0d9488"),
             bold=True,
         )
