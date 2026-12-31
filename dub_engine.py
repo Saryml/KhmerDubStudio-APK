@@ -2085,14 +2085,11 @@ class KhmerDubEngine:
         if not bvid and not aid:
             raise ValueError("Invalid Bilibili link. Paste a bilibili.com/video/BV... or b23.tv link.")
 
-        # Anonymous public headers (NO SESSDATA, NO login cookies, NO cache)
-        anon_buvid = f"{uuid.uuid4().hex.upper()}{int(time.time()) % 99999:05d}infoc"
+        # Normal cookie-free Bilibili headers (NO SESSDATA, NO yt-dlp)
         bili_hdrs = {
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-            "Cookie": f"buvid3={anon_buvid}",
-            "Cache-Control": "no-cache",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
         }
         self._progress(5, "Fetching Bilibili video info")
         view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
@@ -2154,6 +2151,15 @@ class KhmerDubEngine:
             self._download_stream_to_file(durl[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
             self._progress(100, "Bilibili download complete")
             return out_mp4, title
+        play_plain = self._http_get_json(
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0",
+            headers=bili_hdrs,
+        )
+        durl2 = ((play_plain.get("data") or {}).get("durl")) if play_plain.get("code") == 0 else None
+        if durl2 and durl2[0].get("url"):
+            self._download_stream_to_file(durl2[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
+            self._progress(100, "Bilibili download complete")
+            return out_mp4, title
         raise RuntimeError("Could not get a playable Bilibili stream URL.")
 
     def _extract_youtube_id(self, url):
@@ -2167,10 +2173,113 @@ class KhmerDubEngine:
                 return m.group(1)
         return None
 
+    def _find_cookies_file(self, out_dir):
+        candidates = [
+            os.path.join(out_dir, "cookies.txt"),
+            os.path.join(os.path.dirname(os.path.abspath(out_dir)), "cookies.txt"),
+            "/sdcard/Download/cookies.txt",
+            "/sdcard/Download/KhmerDubStudio/cookies.txt",
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p) and os.path.getsize(p) > 20:
+                return p
+        return None
+
+    def _download_with_ytdlp(self, url, out_dir, label="YouTube"):
+        import yt_dlp
+
+        os.makedirs(out_dir, exist_ok=True)
+        ffmpeg_bin = find_ffmpeg()
+        cookies_path = self._find_cookies_file(out_dir)
+
+        def _hook(d):
+            self._check_cancel()
+            status = d.get("status")
+            if status == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                done = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = 5.0 + (done / float(total)) * 88.0
+                    self._progress(pct, f"{label}: {int(done * 100 / total)}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)")
+            elif status == "finished":
+                self._progress(94, f"Finalizing {label} MP4")
+
+        class _SilentLogger:
+            def debug(self, _msg):
+                pass
+            def info(self, _msg):
+                pass
+            def warning(self, _msg):
+                pass
+            def error(self, _msg):
+                pass
+
+        ydl_opts = {
+            "format": "best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "outtmpl": os.path.join(out_dir, "%(title).60s_%(id)s.%(ext)s"),
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "no_color": True,
+            "logtostderr": False,
+            "logger": _SilentLogger(),
+            "retries": 3,
+            "fragment_retries": 3,
+            "http_chunk_size": 4 * 1024 * 1024,
+            "progress_hooks": [_hook],
+            "source_address": None,
+        }
+        if ffmpeg_bin:
+            ydl_opts["ffmpeg_location"] = ffmpeg_bin
+        if cookies_path:
+            ydl_opts["cookiefile"] = cookies_path
+            self._log(f"Using cookies.txt: {cookies_path}")
+
+        self._progress(4, f"Fetching {label} info (yt-dlp)")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("yt-dlp returned no video info.")
+            title = info.get("title") or info.get("id") or "video"
+            final_path = ""
+            req_dls = info.get("requested_downloads") or []
+            if req_dls and req_dls[0].get("filepath"):
+                final_path = req_dls[0]["filepath"]
+            if not final_path or not os.path.isfile(final_path):
+                final_path = ydl.prepare_filename(info)
+            if not os.path.isfile(final_path):
+                stem = os.path.splitext(final_path)[0]
+                if os.path.isfile(stem + ".mp4"):
+                    final_path = stem + ".mp4"
+            if not os.path.isfile(final_path) or os.path.getsize(final_path) < 1024:
+                raise RuntimeError("yt-dlp finished but output MP4 was not found.")
+            self._progress(100, f"{label} download complete")
+            return final_path, title
+
     def _download_youtube(self, url, out_dir):
         vid = self._extract_youtube_id(url)
         if not vid:
             raise ValueError("Invalid YouTube link. Paste a youtube.com or youtu.be link.")
+
+        ytdlp_err = None
+        try:
+            import yt_dlp  # noqa: F401
+            has_ytdlp = True
+        except ImportError:
+            has_ytdlp = False
+
+        if has_ytdlp:
+            try:
+                return self._download_with_ytdlp(f"https://www.youtube.com/watch?v={vid}", out_dir, label="YouTube")
+            except InterruptedError:
+                raise
+            except Exception as e:
+                ytdlp_err = f"[yt-dlp] {e}"
+                self._log(f"yt-dlp failed, falling back to InnerTube: {e}")
+        else:
+            ytdlp_err = "[yt-dlp] NOT installed in this APK (rebuild with yt-dlp in buildozer.spec)"
 
         self._progress(8, "Fetching YouTube video info")
         api_url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
@@ -2453,7 +2562,8 @@ class KhmerDubEngine:
             except Exception as e:
                 errors.append(f"[{client_name}/{stage}] {e}")
 
-        detail = "\n".join(errors[-5:]) if errors else "No working YouTube client found."
+        shown = ([ytdlp_err] if ytdlp_err else []) + errors[-4:]
+        detail = "\n".join(shown) if shown else "No working YouTube client found."
         raise RuntimeError(f"YouTube download failed (PO Token / 403):\n{detail}")
 
     def download_video_url(self, url, out_dir):
