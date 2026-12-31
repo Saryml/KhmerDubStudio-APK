@@ -2039,14 +2039,10 @@ class KhmerDubEngine:
         if not bvid and not aid:
             raise ValueError("Invalid Bilibili link. Paste a bilibili.com/video/BV... or b23.tv link.")
 
-        # Anonymous public headers (NO SESSDATA, NO login cookies, NO cache)
-        anon_buvid = f"{uuid.uuid4().hex.upper()}{int(time.time()) % 99999:05d}infoc"
         bili_hdrs = {
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-            "Cookie": f"buvid3={anon_buvid}",
-            "Cache-Control": "no-cache",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
         }
         self._progress(5, "Fetching Bilibili video info")
         view_q = f"bvid={bvid}" if bvid else f"aid={aid}"
@@ -2106,6 +2102,16 @@ class KhmerDubEngine:
         durl = ((play_prog.get("data") or {}).get("durl")) if play_prog.get("code") == 0 else None
         if durl and durl[0].get("url"):
             self._download_stream_to_file(durl[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
+            self._progress(100, "Bilibili download complete")
+            return out_mp4, title
+        # Extra fallback: plain fnval=0 without html5 parameter
+        play_plain = self._http_get_json(
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=0",
+            headers=bili_hdrs,
+        )
+        durl2 = ((play_plain.get("data") or {}).get("durl")) if play_plain.get("code") == 0 else None
+        if durl2 and durl2[0].get("url"):
+            self._download_stream_to_file(durl2[0]["url"], out_mp4, headers=bili_hdrs, prog_start=10, prog_end=98, label="Bilibili MP4")
             self._progress(100, "Bilibili download complete")
             return out_mp4, title
         raise RuntimeError("Could not get a playable Bilibili stream URL.")
@@ -2272,6 +2278,16 @@ class KhmerDubEngine:
             elif status == "finished":
                 self._progress(94, "Merging MP4 (FFmpeg)")
 
+        class _SilentLogger:
+            def debug(self, _msg):
+                pass
+            def info(self, _msg):
+                pass
+            def warning(self, _msg):
+                pass
+            def error(self, _msg):
+                pass
+
         ydl_opts = {
             "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best",
             "outtmpl": os.path.join(out_dir, "%(title).64s.%(ext)s"),
@@ -2279,6 +2295,10 @@ class KhmerDubEngine:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "noprogress": True,
+            "no_color": True,
+            "logtostderr": False,
+            "logger": _SilentLogger(),
             "retries": 3,
             "fragment_retries": 3,
             "socket_timeout": 30,
@@ -2288,6 +2308,19 @@ class KhmerDubEngine:
         }
         if ffmpeg_bin:
             ydl_opts["ffmpeg_location"] = ffmpeg_bin
+        low_u = (url or "").lower()
+        if "bilibili.tv" in low_u:
+            ydl_opts["http_headers"] = {
+                "Referer": "https://www.bilibili.tv/",
+                "Origin": "https://www.bilibili.tv",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            }
+        elif "bilibili" in low_u or "b23.tv" in low_u:
+            ydl_opts["http_headers"] = {
+                "Referer": "https://www.bilibili.com/",
+                "Origin": "https://www.bilibili.com",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+            }
 
         self._progress(5, "Fetching video info (yt-dlp)")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -2330,8 +2363,12 @@ class KhmerDubEngine:
                 raise
             except Exception as bili_err:
                 if yt_dlp is not None:
-                    self._log(f"Bilibili direct failed ({bili_err}); trying yt-dlp...")
-                    return self._download_with_ytdlp(clean_url, out_dir)
+                    try:
+                        return self._download_with_ytdlp(clean_url, out_dir)
+                    except InterruptedError:
+                        raise
+                    except Exception as ytdlp_err:
+                        raise RuntimeError(f"Bilibili direct: {bili_err}\nyt-dlp fallback: {ytdlp_err}")
                 raise
         # YouTube (and any other supported link): yt-dlp first when bundled in APK
         if yt_dlp is not None:

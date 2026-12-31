@@ -1791,7 +1791,7 @@ class KhmerDubApp(App):
                 self._set_status_threadsafe("Download cancelled.")
             except Exception as e:
                 self._set_status_threadsafe("Download failed.")
-                self._show_popup("Download Error", str(e))
+                self._show_popup("Download Error", f"{e}\n{traceback.format_exc()[-320:]}")
             finally:
                 self._set_busy(False)
 
