@@ -1690,7 +1690,7 @@ class KhmerDubEngine:
                 ass_path = os.path.join(work_dir, "styled_sub.ass")
                 self.save_ass(khmer_text, ass_path, width=vw, height=vh, sub_style=sub_style)
                 esc_ass = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-                fonts_dir = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+                fonts_dir = (os.environ.get("KHMERDUB_APP_DIR") or os.path.dirname(os.path.abspath(__file__))).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
                 cmd_v = [
                     ffmpeg_bin, "-y", "-i", video_path, "-i", out_m4a,
                     "-vf", f"subtitles='{esc_ass}':fontsdir='{fonts_dir}'",
