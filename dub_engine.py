@@ -287,7 +287,7 @@ def parse_timed_lines(raw_text):
                     entries.append((start_s, end_s, body))
             except ValueError:
                 continue
-    return entries
+    return _dedupe_repeated_lines(entries, max_repeat=1)
 
 
 def normalize_khmer_terms(text):
@@ -320,6 +320,31 @@ def _collapse_repetition_loops(text):
     if not s:
         return s
     return re.sub(r"\b(\S+)(?:\s+\1){2,}\b", r"\1", s)
+
+
+def _dedupe_repeated_lines(entries, max_repeat=1):
+    """Drop consecutive duplicate Whisper/translation loop lines (e.g. 10x hallucination loop)."""
+    if not entries:
+        return []
+    out = []
+    prev_norm = ""
+    run_len = 0
+    for item in entries:
+        # item is (s_sec, e_sec, body)
+        s_sec, e_sec, body = item
+        _, clean = strip_speaker_tag(body)
+        norm = re.sub(r"[\s។៕៖,.?!'\"]+", "", (clean or "").lower())
+        if not norm:
+            continue
+        if norm == prev_norm:
+            run_len += 1
+            if run_len > max_repeat:
+                continue
+        else:
+            prev_norm = norm
+            run_len = 1
+        out.append((s_sec, e_sec, body))
+    return out
 
 
 def sanitize_tts_text(raw_text):
@@ -447,7 +472,16 @@ def _parse_srt_or_whisper_stdout(raw_text):
         except ValueError:
             continue
     if out:
-        return "\n".join(out)
+        deduped = []
+        prev_k = ""
+        for ln in out:
+            m_ln = TIMED_LINE_RE.match(ln)
+            key = re.sub(r"[\s។៕៖,.?!]+", "", (m_ln.group(3) if m_ln else ln).lower())
+            if key and key == prev_k:
+                continue
+            prev_k = key
+            deduped.append(ln)
+        return "\n".join(deduped)
 
     # Fallback: whisper.cpp stdout format: [00:00:00.000 --> 00:00:02.500]  text
     for ln in (raw_text or "").splitlines():
@@ -811,6 +845,14 @@ class KhmerDubEngine:
 
             lang = (language or "auto").strip() or "auto"
             threads = str(max(1, min(4, os.cpu_count() or 2)))
+            wav_dur = 0.0
+            try:
+                wav_sz = os.path.getsize(wav_path)
+                if wav_sz > 44:
+                    wav_dur = (wav_sz - 44) / 32000.0  # 16 kHz * 1 ch * 2 bytes/sample
+            except OSError:
+                wav_dur = 0.0
+
             self._progress(30, f"Transcribing offline ({_whisper_model_key(model_option)})")
             self._status(f"Transcribing offline ({_whisper_model_key(model_option)}, lang={lang})...")
             self._log(f"Running whisper.cpp: {whisper_bin} -l {lang} -t {threads}")
@@ -823,13 +865,52 @@ class KhmerDubEngine:
                 "-osrt",
                 "-of", out_prefix,
             ]
-            proc_w = subprocess.run(cmd_w, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_bundled_env())
+            proc_w = subprocess.Popen(
+                cmd_w,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=_bundled_env(),
+            )
+            out_lines = []
+            ts_rx = re.compile(r"-->\s*(\d+:\d+:\d+(?:[.,]\d+)?)")
+            last_pct = 30.0
+            try:
+                if proc_w.stdout:
+                    for raw_ln in proc_w.stdout:
+                        self._check_cancel()
+                        out_lines.append(raw_ln)
+                        if len(out_lines) > 2000:
+                            out_lines = out_lines[-1000:]
+                        if wav_dur > 1.0:
+                            m_ts = ts_rx.search(raw_ln)
+                            if m_ts:
+                                try:
+                                    cur_sec = parse_timestamp(m_ts.group(1))
+                                    pct = 30.0 + min(68.0, (cur_sec / wav_dur) * 68.0)
+                                    if pct >= last_pct + 1.5:
+                                        last_pct = pct
+                                        self._progress(pct, f"Transcribing {int(cur_sec)}s/{int(wav_dur)}s")
+                                        self._status(f"Whisper ({_whisper_model_key(model_option)}): {int(cur_sec)}s / {int(wav_dur)}s")
+                                except ValueError:
+                                    pass
+                proc_w.wait()
+            except Exception:
+                try:
+                    proc_w.terminate()
+                except Exception:
+                    pass
+                raise
+
             raw_srt = ""
             if os.path.exists(out_srt) and os.path.getsize(out_srt) > 0:
                 with open(out_srt, "r", encoding="utf-8", errors="replace") as f:
                     raw_srt = f.read()
-            stdout_txt = proc_w.stdout.decode("utf-8", errors="replace")
-            stderr_txt = proc_w.stderr.decode("utf-8", errors="replace")
+            stdout_txt = "".join(out_lines)
+            stderr_txt = stdout_txt
 
             parsed = _parse_srt_or_whisper_stdout(raw_srt or stdout_txt)
             if not parsed:
@@ -938,7 +1019,7 @@ class KhmerDubEngine:
                             {"text": prompt},
                         ],
                     }]
-                res_txt = self._call_gemini_rest(api_key, model_name, c_contents, timeout=240)
+                res_txt = self._call_gemini_rest(api_key, model_name, c_contents, timeout=90)
                 out_c = []
                 for ln in res_txt.splitlines():
                     s = _clean_timed_line(ln)
@@ -991,8 +1072,8 @@ class KhmerDubEngine:
                             except OSError:
                                 pass
             else:
-                self._progress(40, f"Transcribing with Gemini ({file_size_mb:.1f} MB)")
-                self._status(f"Transcribing with Gemini ({file_size_mb:.1f} MB)...")
+                self._progress(40, f"Transcribing Gemini ({file_size_mb:.1f} MB)")
+                self._status(f"Transcribing with {model_name} ({file_size_mb:.1f} MB)...")
                 cleaned_lines, result = _transcribe_single_clip(media_path, mime_type, offset_sec=0.0)
             output = "\n".join(cleaned_lines).strip() or result.strip()
             if not output:
