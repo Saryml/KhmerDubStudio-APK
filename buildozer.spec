@@ -8,12 +8,11 @@ source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,ttf,so
 version = 1.1.4
 
-requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts,tabulate,typing_extensions,pyjnius,yt-dlp
-
+requirements = python3,kivy,requests,urllib3,certifi,idna,aiohttp,aiohappyeyeballs,aiosignal,async-timeout,attrs,frozenlist,multidict,propcache,yarl,edge-tts>=7.3.1,tabulate,typing_extensions,pyjnius,yt-dlp
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,WAKE_LOCK,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO,READ_MEDIA_VISUAL_USER_SELECTED
-android.api = 34
+android.api = 35
 android.minapi = 24
 android.ndk = 27d
 android.archs = arm64-v8a, armeabi-v7a
