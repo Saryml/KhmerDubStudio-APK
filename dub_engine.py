@@ -862,6 +862,7 @@ class KhmerDubEngine:
                 "-f", wav_path,
                 "-l", lang,
                 "-t", threads,
+                "-pp",
                 "-osrt",
                 "-of", out_prefix,
             ]
@@ -877,6 +878,7 @@ class KhmerDubEngine:
             )
             out_lines = []
             ts_rx = re.compile(r"-->\s*(\d+:\d+:\d+(?:[.,]\d+)?)")
+            pp_rx = re.compile(r"progress\s*=\s*(\d+)\s*%")
             last_pct = 30.0
             try:
                 if proc_w.stdout:
@@ -885,7 +887,15 @@ class KhmerDubEngine:
                         out_lines.append(raw_ln)
                         if len(out_lines) > 2000:
                             out_lines = out_lines[-1000:]
-                        if wav_dur > 1.0:
+                        m_pp = pp_rx.search(raw_ln)
+                        if m_pp:
+                            w_pct = max(0, min(100, int(m_pp.group(1))))
+                            pct = 30.0 + (w_pct / 100.0) * 68.0
+                            if pct >= last_pct + 1.0:
+                                last_pct = pct
+                                self._progress(pct, f"Whisper {w_pct}%")
+                                self._status(f"Whisper ({_whisper_model_key(model_option)}): {w_pct}%")
+                        elif wav_dur > 1.0:
                             m_ts = ts_rx.search(raw_ln)
                             if m_ts:
                                 try:
